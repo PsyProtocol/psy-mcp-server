@@ -244,8 +244,10 @@ export function registerTransfers(server: McpServer, config: PsyConfig, policies
               }
             }
             budget.record(hashes.length ? "submitted" : "unknown", undefined, hashes.at(-1));
-            return result({ status: "ok", submitted: hashes.length ? true : null, claimed: hashes.length, claimedNano: String(total), token: t.token,
-              txHash: hashes.length === 1 ? hashes[0] : undefined, txHashes: hashes, failed, found: r.found });
+            const nothing = !hashes.length && failed.length > 0;
+            return result({ status: nothing ? "error" : "ok", submitted: hashes.length ? true : null, claimed: hashes.length, claimedNano: String(total), token: t.token,
+              txHash: hashes.length === 1 ? hashes[0] : undefined, txHashes: hashes, failed, found: r.found,
+              ...(nothing ? { error: "No private claim was submitted. Check wallet activity before retrying." } : {}) }, nothing);
           }
           if (r.operation === "psyup_deploy") {
             const artifact = await deploymentArtifact(r.project);
