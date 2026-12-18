@@ -615,6 +615,7 @@ mod tests {
             index_confirmed: true,
             l1_tx_hash: Some("0xdeposit".into()),
             claimed: false,
+            claim_end_cap: None,
             delivered: false,
             deposit_proof_json: None,
             nostr_event_ids: Vec::new(),

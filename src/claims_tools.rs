@@ -615,6 +615,7 @@ impl PsyWalletServer {
             index_confirmed: false,
             l1_tx_hash: None,
             claimed: false,
+            claim_end_cap: None,
             delivered: false,
             deposit_proof_json: None,
             nostr_event_ids: Vec::new(),
@@ -718,11 +719,11 @@ impl PsyWalletServer {
                 let expected_index = note.expected_deposit_index;
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
                 let service_proof = loop {
-                    match load_claimable_deposit(&state.wallet, network.as_str(), Some(backup.to_string_lossy().to_string()), None, None, None).await {
+                    match load_claimable_deposit(&state.wallet, network.as_str(), Some(backup.to_string_lossy().to_string()), None, None, None, false).await {
                         Ok(DepositMaterial::Ready { proof, .. }) => break proof,
-                        Ok(DepositMaterial::AlreadyClaimed { .. }) => {
+                        Ok(DepositMaterial::ClaimSubmitted { .. }) => {
                             return err_json(
-                                "deposit settled but was already claimed before its wallet backup could be delivered".to_string(),
+                                "deposit settled, but a claim for it was submitted before its wallet backup could be delivered".to_string(),
                                 json!({ "gate": "deliver", "submitted": true, "l1TxHash": tx, "depositIndex": expected_index }),
                             );
                         }
@@ -873,14 +874,16 @@ impl PsyWalletServer {
                 None,
                 None,
                 a.services_url.as_deref(),
+                false,
             )
             .await
             {
                 Ok(material) => material,
                 Err((reason, extra)) => return err_json(reason, extra),
             };
-            let DepositMaterial::Ready { proof, note: confirmed } = loaded else {
-                return ok_json(json!({ "status": "ok", "alreadyClaimed": true, "depositIndex": note.expected_deposit_index }));
+            let (proof, confirmed) = match loaded {
+                DepositMaterial::Ready { proof, note } => (proof, note),
+                DepositMaterial::ClaimSubmitted { note } => return ok_json(note.claim_submission_report()),
             };
             // Loading may have confirmed the deposit index and moved the file;
             // later writes must go to the confirmed location.
@@ -933,7 +936,7 @@ impl PsyWalletServer {
     }
 
     #[tool(
-        description = "Claim a deposit that the bridge relayer has proved onto Psy, folding it into this wallet's balance. Reads the claim secrets saved by `deposit`, fetches the merkle proof from psy-services, verifies it locally, proves inclusion and claims. Amount-0 gated: claiming only folds in funds already addressed to this wallet."
+        description = "Claim a deposit that the bridge relayer has proved onto Psy, folding it into this wallet's balance. Reads the claim secrets saved by `deposit`, fetches the merkle proof from psy-services, verifies it locally, proves inclusion and claims. Amount-0 gated: claiming only folds in funds already addressed to this wallet. A deposit whose claim was submitted earlier is skipped; pass reclaim=true if that claim never arrived."
     )]
     async fn claim_deposit(&self, Parameters(a): Parameters<ClaimDepositArgs>) -> Result<CallToolResult, McpError> {
         let state = &self.state;
@@ -951,26 +954,30 @@ impl PsyWalletServer {
             a.deposit_index,
             a.source_chain_index,
             a.services_url.as_deref(),
+            a.reclaim,
         )
         .await
         {
             Ok(m) => m,
             Err((reason, extra)) => return err_json(reason, extra),
         };
-        let DepositMaterial::Ready { note, proof } = loaded else {
-            return ok_json(json!({ "status": "ok", "alreadyClaimed": true,
-                                   "note": "This deposit was already claimed." }));
+        let (note, proof) = match loaded {
+            DepositMaterial::Ready { note, proof } => (note, proof),
+            DepositMaterial::ClaimSubmitted { note } => return ok_json(note.claim_submission_report()),
         };
 
         match state.wallet.claim_shield_deposit(&network, &note, &proof).await {
             Ok(leaf) => {
                 let mut done = note.clone();
-                done.claimed = true;
-                let _ = done.persist(&crate::keystore::keystore_dir());
+                done.record_claim_submission(&leaf);
+                if let Err(e) = done.persist(&crate::keystore::keystore_dir()) {
+                    tracing::warn!("could not record the submitted claim for deposit {}: {e:#}", note.expected_deposit_index);
+                }
                 ok_json(json!({
                     "status": "ok", "submitted": true, "claimedBaseUnits": note.amount_base_units,
                     "token": note.l2_token_contract_id, "txHash": leaf,
                     "depositIndex": note.expected_deposit_index,
+                    "note": "The claim was submitted. Check the balance to confirm it landed; if it never does, call claim_deposit with reclaim=true.",
                 }))
             }
             Err(e) => err_json(format!("deposit claim failed: {e:#}"), json!({ "gate": "execute" })),
@@ -1364,7 +1371,8 @@ impl PsyWalletServer {
 
         let mut deposit_notes: Vec<crate::wallet::DepositNote> = Vec::new();
         let mut deposit_proofs: Vec<serde_json::Value> = Vec::new();
-        let mut skipped_claimed: Vec<u64> = Vec::new();
+        // Deposits left out because a claim for them was submitted earlier.
+        let mut skipped_claimed: Vec<serde_json::Value> = Vec::new();
         let mut deposit_lookups: Vec<(Option<String>, Option<u64>, Option<u32>)> =
             a.backup_paths.iter().map(|p| (Some(p.clone()), None, None)).collect();
         deposit_lookups.extend(a.deposit_indices.iter().copied().map(|i| (None, Some(i), Some(0))));
@@ -1377,6 +1385,7 @@ impl PsyWalletServer {
                 deposit_index,
                 source_chain_index,
                 a.services_url.as_deref(),
+                false,
             )
             .await
             {
@@ -1384,7 +1393,7 @@ impl PsyWalletServer {
                     deposit_notes.push(note);
                     deposit_proofs.push(proof);
                 }
-                Ok(DepositMaterial::AlreadyClaimed { note }) => skipped_claimed.push(note.expected_deposit_index),
+                Ok(DepositMaterial::ClaimSubmitted { note }) => skipped_claimed.push(note.claim_submission_report()),
                 Err((reason, extra)) => {
                     refund_all(&mut spent_auths);
                     return err_json(reason, extra);
@@ -1491,9 +1500,9 @@ impl PsyWalletServer {
             refund_all(&mut spent_auths);
             return ok_json(json!({
                 "submitted": false,
-                "alreadyClaimed": skipped_claimed,
+                "depositsSkipped": skipped_claimed,
                 "failed": private_failures,
-                "note": "Nothing left to fold in. Deposits were already claimed and/or private notes failed to parse.",
+                "note": "Nothing left to fold in. Deposits had a claim submitted earlier and/or private notes failed to parse.",
             }));
         }
 
@@ -1515,8 +1524,10 @@ impl PsyWalletServer {
                 let mut claimed_deposits = Vec::new();
                 for note in &deposit_notes {
                     let mut done = note.clone();
-                    done.claimed = true;
-                    let _ = done.persist(&dir);
+                    done.record_claim_submission(&leaf);
+                    if let Err(e) = done.persist(&dir) {
+                        tracing::warn!("could not record the submitted claim for deposit {}: {e:#}", note.expected_deposit_index);
+                    }
                     claimed_deposits.push(note.expected_deposit_index);
                 }
                 ok_json(json!({
@@ -1530,7 +1541,7 @@ impl PsyWalletServer {
                         "senderUserId": sender, "destinationChainIndex": w.dest_chain_index, "nullifier": nullifier,
                     })).collect::<Vec<_>>(),
                     "depositsClaimed": claimed_deposits,
-                    "alreadyClaimed": skipped_claimed,
+                    "depositsSkipped": skipped_claimed,
                     "privateClaimed": private_parsed.len(),
                     "failed": private_failures,
                     "note": "One UPS proof, one fee.",

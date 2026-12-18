@@ -1213,6 +1213,10 @@ struct ClaimDepositArgs {
     source_chain_index: Option<u32>,
     #[serde(default)]
     services_url: Option<String>,
+    /// Claim again a deposit whose earlier claim was submitted but never
+    /// arrived. Without it such a deposit is skipped.
+    #[serde(default)]
+    reclaim: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1531,7 +1535,8 @@ enum DepositMaterial {
         note: crate::wallet::DepositNote,
         proof: serde_json::Value,
     },
-    AlreadyClaimed {
+    /// A claim was submitted for this deposit earlier. Not proof of a claim.
+    ClaimSubmitted {
         note: crate::wallet::DepositNote,
     },
 }
@@ -1584,6 +1589,7 @@ async fn load_claimable_deposit(
     deposit_index: Option<u64>,
     source_chain_index: Option<u32>,
     services_url: Option<&str>,
+    reclaim: bool,
 ) -> Result<DepositMaterial, (String, serde_json::Value)> {
     let dir = crate::keystore::keystore_dir();
     let path = match backup_path {
@@ -1620,8 +1626,8 @@ async fn load_claimable_deposit(
         None => note.network = Some(network.to_string()),
         _ => {}
     }
-    if note.claimed {
-        return Ok(DepositMaterial::AlreadyClaimed { note });
+    if note.skip_claim(reclaim) {
+        return Ok(DepositMaterial::ClaimSubmitted { note });
     }
 
     let network_id = NetworkId::new(network).map_err(|e| (format!("{e:#}"), json!({ "gate": "network" })))?;
