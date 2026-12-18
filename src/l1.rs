@@ -24,6 +24,9 @@ const DEPOSIT_SELECTOR: [u8; 4] = [0x7d, 0xcc, 0x9f, 0x07];
 pub struct L1Client {
     signer: PrivateKeySigner,
     pub rpc_url: String,
+    /// The chain id the configuration names for `rpc_url`. Only a client
+    /// that has one may sign.
+    expected_chain_id: Option<u64>,
 }
 
 /// Largest JSON-RPC response accepted from an L1 node. The calls made here
@@ -111,6 +114,20 @@ fn hex_u64(v: &serde_json::Value) -> Result<u64> {
     u64::from_str_radix(digits, 16).map_err(|e| anyhow!("quantity `{s}` does not fit in 64 bits: {e}"))
 }
 
+/// The chain id to sign for: the configured one, and only when the RPC
+/// serves that chain. A transaction signed for whatever chain the RPC
+/// reports would move funds on a chain the configuration never named.
+fn signing_chain_id(configured: Option<u64>, rpc_chain_id: u64) -> Result<u64> {
+    match configured {
+        Some(expected) if expected == rpc_chain_id => Ok(expected),
+        Some(expected) => bail!(
+            "L1 rpc serves chain id {rpc_chain_id} but the config says chain id {expected} — \
+             refusing to sign for the wrong chain; nothing was sent"
+        ),
+        None => bail!("this L1 client is read-only (it has no configured chain id) and cannot sign"),
+    }
+}
+
 fn abi_word_addr(addr: Address) -> [u8; 32] {
     let mut w = [0u8; 32];
     w[12..].copy_from_slice(addr.as_slice());
@@ -126,10 +143,16 @@ impl L1Client {
     /// had long proved the deposit (live-verified 2026-08-17, idx53: ~40 min
     /// of misleading polls, instant claim once the key was present).
     pub fn read_only(rpc_url: String) -> Self {
-        Self { signer: PrivateKeySigner::from_bytes(&[1u8; 32].into()).expect("constant key"), rpc_url }
+        Self {
+            signer: PrivateKeySigner::from_bytes(&[1u8; 32].into()).expect("constant key"),
+            rpc_url,
+            expected_chain_id: None,
+        }
     }
 
-    pub fn from_env(rpc_url: String) -> Result<Self> {
+    /// The signing client for the chain the configuration calls
+    /// `expected_chain_id`; it refuses to sign when `rpc_url` serves another.
+    pub fn from_env(rpc_url: String, expected_chain_id: u64) -> Result<Self> {
         let key = std::env::var("PSY_MCP_L1_KEY").map_err(|_| {
             anyhow!(
                 "no L1 signer: set PSY_MCP_L1_KEY (an Ethereum private key holding gas + tokens) \
@@ -139,7 +162,7 @@ impl L1Client {
         })?;
         let signer: PrivateKeySigner =
             key.trim().parse().context("PSY_MCP_L1_KEY is not a valid private key")?;
-        Ok(Self { signer, rpc_url })
+        Ok(Self { signer, rpc_url, expected_chain_id: Some(expected_chain_id) })
     }
 
     pub fn address(&self) -> Address {
@@ -148,6 +171,11 @@ impl L1Client {
 
     pub async fn chain_id(&self) -> Result<u64> {
         hex_u64(&rpc(&self.rpc_url, "eth_chainId", serde_json::json!([])).await?)
+    }
+
+    /// The configured chain id, after checking that the RPC serves it.
+    pub async fn verify_chain(&self) -> Result<u64> {
+        signing_chain_id(self.expected_chain_id, self.chain_id().await?)
     }
 
     /// ERC20 `allowance(owner, spender)`.
@@ -262,7 +290,7 @@ impl L1Client {
     ) -> std::result::Result<(String, serde_json::Value), SendFailure> {
         let from = format!("{}", self.address());
         let not_sent = |error: anyhow::Error| SendFailure { tx_hash: None, reverted: false, error };
-        let chain_id = self.chain_id().await.map_err(not_sent)?;
+        let chain_id = self.verify_chain().await.map_err(not_sent)?;
         let nonce = rpc(&self.rpc_url, "eth_getTransactionCount", serde_json::json!([from, "pending"]))
             .await
             .and_then(|v| hex_u64(&v))
@@ -764,6 +792,82 @@ pub(crate) mod tests {
         };
         assert!(format!("{err:#}").contains("byte limit"), "{err:#}");
         assert!(matches!(rpc_call(&url, "eth_sendRawTransaction", serde_json::json!([])).await, RpcOutcome::Unreachable(_)));
+    }
+
+    #[test]
+    fn signing_requires_the_configured_chain() {
+        assert_eq!(signing_chain_id(Some(11_155_111), 11_155_111).unwrap(), 11_155_111);
+        let err = signing_chain_id(Some(1), 5).expect_err("a mismatch must be refused").to_string();
+        assert!(err.contains("chain id 5") && err.contains("chain id 1"), "{err}");
+        assert!(signing_chain_id(None, 1).is_err(), "a client with no configured chain must not sign");
+    }
+
+    fn signing_client(rpc_url: String, expected_chain_id: u64) -> L1Client {
+        L1Client {
+            signer: PrivateKeySigner::from_bytes(&[7u8; 32].into()).unwrap(),
+            rpc_url,
+            expected_chain_id: Some(expected_chain_id),
+        }
+    }
+
+    /// A node on chain id 5 that accepts every other call, recording the
+    /// methods it is asked for.
+    fn spawn_chain_5_node() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = methods.clone();
+        let (url, _) = spawn_json_rpc_fixture(move |req| {
+            let method = req["method"].as_str().unwrap_or_default().to_string();
+            seen.lock().unwrap().push(method.clone());
+            match method.as_str() {
+                "eth_chainId" => rpc_ok(serde_json::json!("0x5")),
+                "eth_feeHistory" => rpc_ok(serde_json::json!({ "baseFeePerGas": ["0x1"], "reward": [["0x1"]] })),
+                _ => rpc_ok(serde_json::json!("0x5208")),
+            }
+        });
+        (url, methods)
+    }
+
+    #[tokio::test]
+    async fn a_send_on_the_wrong_chain_is_refused_before_signing() {
+        let (url, methods) = spawn_chain_5_node();
+        let mut recorded = false;
+        let failure = signing_client(url, 1)
+            .send_recorded(test_bridge(), vec![1, 2, 3], U256::ZERO, |_| {
+                recorded = true;
+                Ok(())
+            })
+            .await
+            .expect_err("the rpc serves chain 5 while the config says chain 1");
+        assert!(!failure.is_unresolved(), "nothing was signed or sent");
+        assert!(failure.tx_hash.is_none());
+        assert!(!recorded, "no transaction hash exists to record");
+        let message = format!("{:#}", failure.error);
+        assert!(message.contains("chain id 5") && message.contains("chain id 1"), "{message}");
+        assert_eq!(*methods.lock().unwrap(), ["eth_chainId"], "the send stops at the chain check");
+    }
+
+    #[tokio::test]
+    async fn a_send_on_the_configured_chain_goes_on_to_broadcast() {
+        let (url, methods) = spawn_chain_5_node();
+        // The node answers the broadcast with a hash that is not ours, which
+        // ends the send without waiting for a receipt.
+        let failure = signing_client(url, 5)
+            .send_recorded(test_bridge(), vec![1, 2, 3], U256::ZERO, |_| Ok(()))
+            .await
+            .expect_err("the fixture returns a foreign transaction hash");
+        assert!(failure.is_unresolved());
+        assert!(methods.lock().unwrap().iter().any(|m| m == "eth_sendRawTransaction"));
+    }
+
+    #[tokio::test]
+    async fn a_read_only_client_cannot_send() {
+        let (url, methods) = spawn_chain_5_node();
+        let failure = L1Client::read_only(url)
+            .send_recorded(test_bridge(), vec![], U256::ZERO, |_| Ok(()))
+            .await
+            .expect_err("a read-only client has no configured chain to sign for");
+        assert!(!failure.is_unresolved());
+        assert!(!methods.lock().unwrap().iter().any(|m| m == "eth_sendRawTransaction"));
     }
 
     #[test]

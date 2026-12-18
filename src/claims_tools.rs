@@ -542,10 +542,17 @@ impl PsyWalletServer {
             Ok(url) => url,
             Err(e) => fail!(e, json!({ "gate": "config", "field": "l1_rpc_urls" })),
         };
-        let l1 = match crate::l1::L1Client::from_env(l1_rpc) {
+        let l1 = match crate::l1::L1Client::from_env(l1_rpc, l1_chain_id) {
             Ok(c) => c,
             Err(e) => fail!(format!("{e:#}"), json!({ "gate": "l1-key" })),
         };
+        // Refuse an RPC on another chain before reading balances from it.
+        if let Err(e) = l1.verify_chain().await {
+            fail!(
+                format!("{e:#}"),
+                json!({ "gate": "l1", "sourceChainIndex": a.source_chain_index, "l1ChainId": l1_chain_id })
+            );
+        }
         let token_str = match network_l1_token(&state.wallet, &network, a.source_chain_index, &a.token) {
             Some(t) => t,
             None => fail!(format!("no L1 address known for {}", a.token), json!({ "gate": "config" })),
