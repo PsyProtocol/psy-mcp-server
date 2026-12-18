@@ -173,12 +173,8 @@ impl PsyWalletServer {
                 let status = r.status().as_u16();
                 let settled = r.headers().get("x-payment-response").and_then(|v| v.to_str().ok()).map(String::from);
                 let body = r.text().await.unwrap_or_default();
-                ok_json(json!({
-                    "status": "ok", "paid": true, "httpStatus": status,
-                    "amount": amount, "toUserId": recipient, "token": token,
-                    "txHash": tx_hash, "paymentResponse": settled,
-                    "body": truncate(&body),
-                }))
+                paid_response(status, &body, settled, &header,
+                    json!({ "amount": amount, "toUserId": recipient, "token": token, "txHash": tx_hash }))
             }
             Err(e) => err_json(
                 format!("paid {amount} (tx {tx_hash}) but the retry failed: {e}. Retry with the X-PAYMENT header below — do not pay again."),
@@ -357,6 +353,74 @@ impl PsyWalletServer {
                 ),
                 json!({ "gate": "unsettled", "valid": false }),
             ),
+        }
+    }
+}
+
+/// The tool result once the payment has been made and the seller answered.
+/// Only a 2xx answer is a served resource. Any other status is an error that
+/// carries the receipt, so the caller retries with it and does not pay twice.
+fn paid_response(
+    status: u16,
+    body: &str,
+    payment_response: Option<String>,
+    x_payment: &str,
+    mut paid: serde_json::Value,
+) -> Result<CallToolResult, McpError> {
+    paid["paid"] = json!(true);
+    paid["httpStatus"] = json!(status);
+    paid["paymentResponse"] = json!(payment_response);
+    paid["body"] = json!(truncate(body));
+    if (200..300).contains(&status) {
+        return ok_json(paid);
+    }
+    paid["gate"] = json!("served");
+    paid["xPayment"] = json!(x_payment);
+    err_json(
+        format!("paid, but the seller answered HTTP {status}. Retry the request with the X-PAYMENT header below; do not pay again."),
+        paid,
+    )
+}
+
+#[cfg(test)]
+mod paid_response_tests {
+    use super::*;
+
+    fn out(result: Result<CallToolResult, McpError>) -> (bool, serde_json::Value) {
+        let result = result.unwrap();
+        let body = serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        (result.is_error == Some(true), body)
+    }
+
+    fn paid() -> serde_json::Value {
+        json!({ "amount": 5, "toUserId": 9, "token": "PSY", "txHash": "aa" })
+    }
+
+    #[test]
+    fn a_served_resource_is_a_success() {
+        let (is_error, body) = out(paid_response(200, "content", Some("settled".into()), "HEADER", paid()));
+        assert!(!is_error);
+        assert_eq!(body["paid"], true);
+        assert_eq!(body["httpStatus"], 200);
+        assert_eq!(body["body"], "content");
+        assert_eq!(body["paymentResponse"], "settled");
+        assert_eq!(body["txHash"], "aa");
+    }
+
+    /// The money has moved. A seller that then answers 500, or 402 again
+    /// because its indexer has not caught up, must leave the caller able to
+    /// retry with the same receipt instead of paying a second time.
+    #[test]
+    fn a_refusal_after_payment_returns_the_receipt_to_retry_with() {
+        for status in [402u16, 404, 500, 503] {
+            let (is_error, body) = out(paid_response(status, "try later", None, "HEADER", paid()));
+            assert!(is_error, "{status} after payment is not a success");
+            assert_eq!(body["gate"], "served");
+            assert_eq!(body["paid"], true);
+            assert_eq!(body["httpStatus"], status);
+            assert_eq!(body["xPayment"], "HEADER");
+            assert_eq!(body["txHash"], "aa");
+            assert!(body["error"].as_str().unwrap().contains("do not pay again"), "{body}");
         }
     }
 }
