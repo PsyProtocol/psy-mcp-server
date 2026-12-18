@@ -286,10 +286,12 @@ struct CreateWalletArgs {
     #[serde(default)]
     #[serde(rename = "perTransaction", alias = "per_transaction_nano")]
     per_transaction_nano: Option<u64>,
+    /// Daily cap. The day is the UTC calendar day: the counter resets at 00:00 UTC.
     #[serde(default)]
     #[serde(rename = "perDay", alias = "per_day_nano")]
     per_day_nano: Option<u64>,
-    /// Rolling 30-day cap. Omit for no monthly limit.
+    /// 30-day cap over fixed windows: the counter resets every 30 days counted
+    /// from the Unix epoch, not 30 days after a payment. Omit for no monthly limit.
     #[serde(default)]
     #[serde(rename = "perMonth", alias = "per_month_nano")]
     per_month_nano: Option<u64>,
@@ -455,11 +457,12 @@ struct UpdatePolicyArgs {
     #[serde(default)]
     #[serde(rename = "perTransaction", alias = "per_transaction_nano")]
     per_transaction_nano: Option<u64>,
-    /// Omit to leave the daily cap unchanged.
+    /// Omit to leave the daily cap unchanged. The day is the UTC calendar day.
     #[serde(default)]
     #[serde(rename = "perDay", alias = "per_day_nano")]
     per_day_nano: Option<u64>,
-    /// Rolling 30-day cap. OMIT to leave it unchanged; pass `null` to remove
+    /// 30-day cap over fixed windows (resets every 30 days counted from the
+    /// Unix epoch). OMIT to leave it unchanged; pass `null` to remove
     /// it.
     #[serde(default, alias = "perMonth")]
     per_month_nano: Option<Option<u64>>,

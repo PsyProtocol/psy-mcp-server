@@ -1319,6 +1319,8 @@ impl PolicyEngine {
             }
         }
         let mut selected = None;
+        // Refusals found while choosing: (policy, agent, recipient, amount, method, reason).
+        let mut refusals: Vec<(String, String, String, u64, String, String)> = Vec::new();
         for (id, policy) in &self.policies {
             if requested.is_some_and(|wanted| wanted != id) { continue; }
             // A legacy unbound policy can still be used via its existing session.
@@ -1336,16 +1338,30 @@ impl PolicyEngine {
                 preview.spent_today = preview.spent_today.saturating_add(leg.amount);
                 preview.spent_this_month = preview.spent_this_month.saturating_add(leg.amount);
                 preview.spent_total = preview.spent_total.saturating_add(leg.amount);
-                reason
+                reason.map(|reason| (leg, reason))
             });
-            if let Some(reason) = denial {
-                if requested.is_some() { anyhow::bail!("{reason}"); }
+            if let Some((leg, reason)) = denial {
+                refusals.push((id.clone(), policy.agent_id.clone(), leg.recipient.clone().unwrap_or_default(),
+                    leg.amount, leg.method.clone(), reason));
                 continue;
             }
             anyhow::ensure!(selected.is_none(), "multiple wallet policies permit this operation; specify policy_id in prepare");
             selected = Some(id.clone());
         }
-        selected.ok_or_else(|| anyhow!("no active policy permits this operation for the selected wallet"))
+        if let Some(id) = selected {
+            return Ok(id);
+        }
+        let named = requested.is_some();
+        // Nothing permits it. Record why, as a refused payment would be, so a
+        // preview cannot probe the allowlist or the caps without the owner
+        // seeing it in the blocked attempts.
+        for (policy_id, agent, recipient, amount, method, reason) in &refusals {
+            self.record_denial(policy_id, agent, recipient, *amount, method, reason);
+        }
+        match (named, refusals.into_iter().next()) {
+            (true, Some(refusal)) => Err(anyhow!("{}", refusal.5)),
+            _ => Err(anyhow!("no active policy permits this operation for the selected wallet")),
+        }
     }
 
     pub fn active_auto_session(&self) -> Option<AutoSession> {

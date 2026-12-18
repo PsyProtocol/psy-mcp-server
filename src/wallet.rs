@@ -293,7 +293,7 @@ const REGISTRATION_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// capabilities compiled into the identity's circuit. A plain key wallet has
 /// none — its authority is unrestricted at the circuit level and bounded only
 /// by policy.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LoadedUser {
     /// Local display name; never used for cryptographic identity.
     pub name: String,
@@ -310,6 +310,21 @@ pub struct LoadedUser {
     /// must come from the key, or the address becomes linkable to the
     /// public user id.
     pub private_key: QHashOut<F>,
+}
+
+/// Hand-written so that a `{:?}` in a log line or an error never prints the key.
+impl std::fmt::Debug for LoadedUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedUser")
+            .field("name", &self.name)
+            .field("pk_hash", &self.pk_hash)
+            .field("user_id", &self.user_id)
+            .field("fingerprint", &self.fingerprint)
+            .field("sign_type", &self.sign_type)
+            .field("mandate", &self.mandate)
+            .field("private_key", &"[redacted]")
+            .finish()
+    }
 }
 
 impl LoadedUser {
@@ -3932,5 +3947,31 @@ mod deposit_claim_record_tests {
         let report = note.claim_submission_report();
         assert_eq!(report["claimSubmitted"], true);
         assert!(report["claimEndCap"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod loaded_user_debug_tests {
+    use super::*;
+
+    /// A `{:?}` of the wallet in a log line or an error must not carry the key.
+    #[test]
+    fn debug_output_leaves_the_private_key_out() {
+        let user = LoadedUser {
+            name: "Wallet".into(),
+            pk_hash: QHashOut::<F>::from_values(1, 2, 3, 4),
+            user_id: 7,
+            fingerprint: QHashOut::<F>::from_values(5, 6, 7, 8),
+            sign_type: "zk".into(),
+            mandate: None,
+            private_key: QHashOut::<F>::from_values(0xdead_beef_0000_0001, 0xdead_beef_0000_0002, 0xdead_beef_0000_0003, 0xdead_beef_0000_0004),
+        };
+        let shown = format!("{user:?}");
+        assert!(shown.contains("user_id: 7"), "{shown}");
+        assert!(shown.contains("private_key: \"[redacted]\""), "{shown}");
+        let key = format!("{:?}", user.private_key);
+        assert!(!shown.contains(&key), "{shown}");
+        assert!(!shown.to_ascii_lowercase().contains("deadbeef"), "{shown}");
+        assert!(!shown.contains(&0xdead_beef_0000_0001u64.to_string()), "{shown}");
     }
 }
