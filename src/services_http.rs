@@ -53,6 +53,21 @@ pub(crate) async fn read_body_capped(mut response: reqwest::Response, max_bytes:
     Ok(body)
 }
 
+/// Read at most `max_bytes` of a response body as text and stop there. Unlike
+/// `read_body_capped` this never fails: a body that is too long or breaks off
+/// yields what arrived. For answers that are shown, not parsed as a whole,
+/// and that the caller may already have paid for.
+pub(crate) async fn read_text_prefix(mut response: reqwest::Response, max_bytes: usize) -> String {
+    let mut body = Vec::new();
+    while body.len() < max_bytes {
+        match response.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk[..chunk.len().min(max_bytes - body.len())]),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
+}
+
 /// `read_body_capped`, decoded as JSON.
 pub(crate) async fn read_json_capped(response: reqwest::Response, max_bytes: usize) -> anyhow::Result<serde_json::Value> {
     let body = read_body_capped(response, max_bytes).await?;
@@ -109,6 +124,28 @@ mod tests {
         let error = get_json(&url).await.expect_err("redirect responses must be rejected");
         assert!(error.to_string().contains("configure the final service URL directly"));
         server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_text_prefix_stops_at_the_limit_and_keeps_what_it_read() -> anyhow::Result<()> {
+        let body = "a".repeat(64 * 1024);
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let (url, _server) = serve_once(format!("{head}{body}")).await?;
+        let text = read_text_prefix(client()?.get(&url).send().await?, 1000).await;
+        assert_eq!(text, "a".repeat(1000), "a long body is cut, not refused: the caller may already have paid for it");
+
+        let (url, server) = serve_once(&b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"[..]).await?;
+        assert_eq!(read_text_prefix(client()?.get(&url).send().await?, 1000).await, "hello");
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_text_prefix_survives_a_body_that_breaks_off() -> anyhow::Result<()> {
+        // Declares 100 bytes, sends 5, closes.
+        let (url, _server) = serve_once(&b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello"[..]).await?;
+        assert_eq!(read_text_prefix(client()?.get(&url).send().await?, 1000).await, "hello");
         Ok(())
     }
 

@@ -1,6 +1,10 @@
 use super::*;
 use crate::wallet_network;
 
+/// Most of a seller's answer this server reads. A 402 challenge is a small
+/// JSON document and a served body is shown truncated, so nothing needs more.
+const MAX_SELLER_BODY_BYTES: usize = 1024 * 1024;
+
 #[tool_router(router = x402_tools_router, vis = "pub(crate)")]
 impl PsyWalletServer {
     #[tool(
@@ -38,7 +42,9 @@ impl PsyWalletServer {
             Ok(url) => url,
             Err(e) => return err_json(format!("bad URL {}: {e}", a.url), json!({ "gate": "url" })),
         };
-        let client = match reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build() {
+        // The shared client: no redirects, and a bound on the connection and
+        // on the whole exchange, so a seller cannot hold the call open.
+        let client = match crate::services_http::client() {
             Ok(c) => c,
             Err(e) => return err_json(format!("http client: {e}"), json!({ "gate": "fetch" })),
         };
@@ -52,7 +58,7 @@ impl PsyWalletServer {
                 Ok(r) => {
                     let status = r.status().as_u16();
                     let settled = r.headers().get("x-payment-response").and_then(|v| v.to_str().ok()).map(String::from);
-                    let body = r.text().await.unwrap_or_default();
+                    let body = crate::services_http::read_text_prefix(r, MAX_SELLER_BODY_BYTES).await;
                     receipt_retry_response(status, &body, settled, receipt)
                 }
                 Err(e) => err_json(
@@ -68,14 +74,14 @@ impl PsyWalletServer {
         };
         if first.status() != reqwest::StatusCode::PAYMENT_REQUIRED {
             let status = first.status().as_u16();
-            let body = first.text().await.unwrap_or_default();
+            let body = crate::services_http::read_text_prefix(first, MAX_SELLER_BODY_BYTES).await;
             return ok_json(json!({
                 "status": "ok", "paid": false, "httpStatus": status,
                 "body": truncate(&body), "note": "No payment was requested.",
             }));
         }
 
-        let challenge_raw = first.text().await.unwrap_or_default();
+        let challenge_raw = crate::services_http::read_text_prefix(first, MAX_SELLER_BODY_BYTES).await;
         let challenge: crate::x402::PaymentRequired = match serde_json::from_str(&challenge_raw) {
             Ok(c) => c,
             Err(e) => {
@@ -191,7 +197,7 @@ impl PsyWalletServer {
             Ok(r) => {
                 let status = r.status().as_u16();
                 let settled = r.headers().get("x-payment-response").and_then(|v| v.to_str().ok()).map(String::from);
-                let body = r.text().await.unwrap_or_default();
+                let body = crate::services_http::read_text_prefix(r, MAX_SELLER_BODY_BYTES).await;
                 paid_response(status, &body, settled, &header,
                     json!({ "amount": amount, "toUserId": recipient, "token": token, "txHash": tx_hash }))
             }
