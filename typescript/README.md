@@ -212,6 +212,9 @@ relative path and source, then `psyup_build` with the project name. These tools
 use the installed psyup binary and the same project layouts as the Rust server.
 Set `PSY_MCP_CONTRACTS_ROOT` to override the default `~/psy-mcp-contracts`
 directory and `PSYUP_BIN` to select a different installed binary.
+A project name starts with a letter or digit. A psyup run is stopped after
+10 minutes; `PSY_MCP_PSYUP_TIMEOUT_SECONDS` changes the limit. `write_source`
+refuses any path with a `.git` component, in any letter case.
 
 Use `prepare_call_contract` with the deployed contract_id, method_name and
 inputs. Supply large unsigned inputs as decimal strings to preserve precision.
