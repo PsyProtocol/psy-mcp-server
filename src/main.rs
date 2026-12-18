@@ -806,7 +806,7 @@ impl PsyWalletServer {
         if dir.exists() {
             return err_json(format!("project `{}` already exists", a.name), json!({}));
         }
-        match psyup::run_psyup(&["new", &a.name], &root, &[]) {
+        match psyup::run_psyup(&["new", &a.name], &root, &[]).await {
             Ok((true, out)) => ok_json(json!({ "ok": true, "project": a.name, "path": dir.display().to_string(), "output": out })),
             Ok((false, out)) => err_json(format!("psyup new failed:\n{out}"), json!({ "output": out })),
             Err(e) => err_json(e, json!({})),
@@ -817,6 +817,9 @@ impl PsyWalletServer {
         description = "Write (or overwrite) one source file inside an existing contract project. `path` is project-relative and must stay inside the project — traversal is refused. After writing, call psyup_build to compile."
     )]
     async fn write_source(&self, Parameters(a): Parameters<WriteSourceArgs>) -> Result<CallToolResult, McpError> {
+        if let Err(e) = psyup::check_source_size(a.source.len()) {
+            return err_json(e, json!({ "gate": "args" }));
+        }
         let root = match psyup::contracts_root() {
             Ok(r) => r,
             Err(e) => return err_json(e, json!({})),
@@ -870,7 +873,7 @@ impl PsyWalletServer {
             Ok(c) => c,
             Err(e) => return err_json(e, json!({})),
         };
-        match psyup::run_psyup(&["build"], &cdir, &[]) {
+        match psyup::run_psyup(&["build"], &cdir, &[]).await {
             Ok((true, out)) => ok_json(json!({ "ok": true, "project": a.project, "output": out })),
             Ok((false, out)) => err_json(format!("build failed:\n{out}"), json!({ "output": out })),
             Err(e) => err_json(e, json!({})),
@@ -935,13 +938,19 @@ impl PsyWalletServer {
                 return err_json(e, json!({}));
             }
         };
-        match psyup::run_psyup(&["deploy"], &cdir, &[("PRIVATE_KEY", key_hex)]) {
+        match psyup::run_psyup(&["deploy"], &cdir, &[("PRIVATE_KEY", key_hex)]).await {
             Ok((true, out)) => ok_json(json!({ "ok": true, "project": a.project, "output": out })),
             Ok((false, out)) => {
                 // Nothing went on chain; give the fee back.
                 self.policy.lock().unwrap().refund(&auth, CONTRACT_POLICY_CHARGE_NANO);
                 err_json(format!("deploy failed:\n{out}"), json!({ "output": out }))
             }
+            // psyup was started and did not finish: the deploy may already be
+            // on chain, so the fee stays charged.
+            Err(e) if e.may_have_run() => err_json(
+                format!("deploy outcome unknown: {e}"),
+                json!({ "submitted": "unknown", "note": "Check whether the contract was deployed before retrying." }),
+            ),
             Err(e) => {
                 self.policy.lock().unwrap().refund(&auth, CONTRACT_POLICY_CHARGE_NANO);
                 err_json(e, json!({}))
