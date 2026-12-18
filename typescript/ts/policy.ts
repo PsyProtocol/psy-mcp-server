@@ -201,6 +201,7 @@ export function registerPolicies(server: McpServer, selectedIdentity: (network: 
     insert(policy);
     return policyId;
   };
+  const bound = (network: string, userId: number) => policyIds().map(get).filter(p => p.network === network && p.userId === userId);
 
   type Payment = { network: string, userId: number, method: "withdraw" | "deposit" | "claim_deposit" | "retry_deposit_delivery" | "private_transfer" | "x402_fetch" | "private_claim" | "deploy_contract" | "transfer" | "claim" | `call_contract:${number}`, legs: { method?: "claim_deposit" | "withdraw" | "claim" | "private_claim" | "transfer", recipient: string, seller?: string, charge: number }[], charge: number, session?: string, policyId?: string };
   type Leg = Payment["legs"][number];
@@ -294,6 +295,6 @@ export function registerPolicies(server: McpServer, selectedIdentity: (network: 
       },
     };
   }
-  return { create, select, charge, approve, automatic };
+  return { create, bound, select, charge, approve, automatic };
 }
 export type Policies = ReturnType<typeof registerPolicies>;

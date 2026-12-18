@@ -82,7 +82,8 @@ export function registerWallets(server: McpServer, config: PsyConfig) {
       return failure("Select one signing identity. A key file supplies its own fingerprint");
     for (const [ticket, item] of pending) if (item.expires <= Date.now()) pending.delete(ticket);
     const token = randomBytes(32).toString("hex");
-    const transaction = { ...args, network };
+    const transaction = { ...args, network, ...(args.mode === "load" ? { existingPolicy:
+      "A policy already bound to this wallet is kept. No policy is created and the limits in this request are ignored." } : {}) };
     pending.set(token, { args: transaction, expires: Date.now() + 300000 });
     return result({ status: "prepared", operation: "create_wallet", submitted: false,
       confirmation_token: token, expiresInSeconds: 300, transaction });
@@ -162,8 +163,14 @@ export function registerWallets(server: McpServer, config: PsyConfig) {
       wallets.set(network, entries);
       active.set(network, publicKey);
       gate = "policy";
-      const policyId = policies.create(network, userId, args);
-      return result({ status: "ok", policyId, registrationError, allowedRecipientCount: args.allowed_recipients?.length ?? null, network, name, signType, fingerprint: await account.getFingerprint!(), userId, psyId: "Psy-" + String(userId).padStart(8, "0"), publicKey, keyBackedUp: Boolean(backupPath) });
+      // Loading must not widen a governed wallet: a second policy would bring open defaults and fresh counters.
+      const existing = args.mode === "load" ? policies.bound(network, userId) : [];
+      const policyId = existing.length ? (existing.length === 1 ? existing[0].policyId : undefined) : policies.create(network, userId, args);
+      const reuse = args.mode !== "load" ? {} : { policyReused: existing.length > 0,
+        ...(existing.length > 1 ? { policyIds: existing.map(p => p.policyId) } : {}) };
+      const allowedRecipientCount = existing.length > 1 ? undefined :
+        existing.length ? existing[0].allowed_recipients?.length ?? null : args.allowed_recipients?.length ?? null;
+      return result({ status: "ok", policyId, ...reuse, registrationError, allowedRecipientCount, network, name, signType, fingerprint: await account.getFingerprint!(), userId, psyId: "Psy-" + String(userId).padStart(8, "0"), publicKey, keyBackedUp: Boolean(backupPath) });
     } catch (error) {
       const detail = diagnostic(error);
       return result({ status: "error", gate, error: detail.message, code: detail.code, registrationError,

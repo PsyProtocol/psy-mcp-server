@@ -101,7 +101,10 @@ for that network. Software-defined wallet recovery currently requires the Rust b
 
 Use Node 24 for the native server. Wallet creation previews the per-payment,
 daily, 30-day and lifetime limits and the recipient list in the host form.
-Successful execution returns a policyId. Both servers read and update `policies.json` under the same
+Successful execution returns a policyId. Load mode never adds a policy to a
+wallet that already has one on that network: it returns the existing policyId
+with `policyReused: true` (or `policyIds` when several exist) and ignores the
+limits in the request. Both servers read and update `policies.json` under the same
 `policies.lock` in the keystore. On upgrade, stop older TS processes before
 starting this version. Its first policy access imports missing IDs from
 `policies-ts.sqlite`, preserves the original database and marks the import
