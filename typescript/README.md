@@ -149,8 +149,12 @@ For execution, pass only the confirmation_token to `execute_transfer` and
 review the host form. The server checks balances, signs and proves through the
 SDK and rechecks the reservation before broadcast. Approval reserves the budget.
 A failed proof refunds the reservation and appears in the spend log as
-`refunded: true`. An ambiguous
-broadcast returns `submitted: null` with the end-user-leaf hash and retains
+`refunded: true`. So does a broadcast the SDK or the Realm edge refuses
+because the wallet state changed before submission (stale trace anchor, stale
+nonce, or the edge's `Invalid start_user_leaf_hash` reply): it returns
+`submitted: false` with `code: "TRANSACTION_REJECTED"`. Every other broadcast
+error is ambiguous: it returns `submitted: null` with
+`code: "SUBMISSION_UNKNOWN"` and the end-user-leaf hash and retains
 the charge. Check that hash before retrying. A successful response confirms
 submission; inclusion requires a separate chain read.
 
