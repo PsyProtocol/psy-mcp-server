@@ -5,7 +5,31 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
 const amount = z.number().int().nonnegative();
-const recipients = z.array(z.string());
+const defaultMethods = ["transfer", "private_transfer", "claim", "private_claim", "withdraw", "deposit", "claim_deposit", "x402_fetch"];
+const idArgs = z.object({ policy_id: z.string() }).strict();
+const ok = (body: object) => ({ content: [{ type: "text" as const, text: JSON.stringify({ status: "ok", ...body }) }] });
+const fail = (error: string, extra?: object) => ({ isError: true, content: [{ type: "text" as const, text: JSON.stringify({ status: "error", error, ...extra }) }] });
+
+// The seller is the host the request is sent to, so it comes from the same WHATWG parse as the request.
+// A bare hex or decimal host could equal a user ID or key entry and names no seller.
+function sellerHost(raw: string) {
+  let url: URL;
+  try { url = new URL(raw); } catch { return; }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return;
+  const host = url.host.toLowerCase();
+  return /^[0-9a-f]*$/.test(host) ? undefined : host;
+}
+function normalize(raw: string) {
+  const s = raw.trim().toLowerCase();
+  if (s.includes("://") || /^https?:/.test(s)) return sellerHost(raw.trim());
+  const digits = s.replace(/^psy-/, "");
+  if (/^\d+$/.test(digits)) return BigInt(digits).toString();
+  if (/^0x[0-9a-f]+$/.test(s) && /[a-f]/.test(s.slice(2))) return s.slice(2);
+  return s;
+}
+
+const recipients = z.array(z.string().refine(v => normalize(v) !== undefined, "Invalid recipient URL"));
+const normalizeAll = (list: string[]) => list.flatMap(v => normalize(v) ?? []);
 export const creationLimits = {
   agent_id: z.string().default("default-agent"),
   perTransaction: amount.default(5_000_000_000), perDay: amount.default(50_000_000_000),
@@ -14,19 +38,6 @@ export const creationLimits = {
 };
 const limitsSchema = z.object(creationLimits);
 type Limits = z.infer<typeof limitsSchema>;
-const defaultMethods = ["transfer", "private_transfer", "claim", "private_claim", "withdraw", "deposit", "claim_deposit", "x402_fetch"];
-const idArgs = z.object({ policy_id: z.string() }).strict();
-const ok = (body: object) => ({ content: [{ type: "text" as const, text: JSON.stringify({ status: "ok", ...body }) }] });
-const fail = (error: string, extra?: object) => ({ isError: true, content: [{ type: "text" as const, text: JSON.stringify({ status: "error", error, ...extra }) }] });
-
-function normalize(raw: string) {
-  const s = raw.trim().toLowerCase();
-  if (s.includes("://")) return s.slice(s.indexOf("://") + 3).split(/[/?#]/)[0].split("@").at(-1)!.replace(/\.+$/, "");
-  const digits = s.replace(/^psy-/, "");
-  if (/^\d+$/.test(digits)) return BigInt(digits).toString();
-  if (/^0x[0-9a-f]+$/.test(s) && /[a-f]/.test(s.slice(2))) return s.slice(2);
-  return s;
-}
 
 type AutoOperation = "private_transfer" | "x402_fetch" | "transfer" | "claim_all";
 export function registerPolicies(server: McpServer, selectedIdentity: (network: string) => Promise<{ userId: number, pkHash: string }>,
@@ -176,7 +187,7 @@ export function registerPolicies(server: McpServer, selectedIdentity: (network: 
       if (args.perMonth !== undefined) p.perMonth = args.perMonth;
       if (args.totalBudget !== undefined) p.totalBudget = args.totalBudget;
       if (args.allowed_methods?.length) p.allowed_methods = args.allowed_methods;
-      if (args.allowed_recipients !== undefined) p.allowed_recipients = args.allowed_recipients?.map(normalize) ?? null;
+      if (args.allowed_recipients !== undefined) p.allowed_recipients = args.allowed_recipients ? normalizeAll(args.allowed_recipients) : null;
       for (const field of args.remove_limits ?? []) p[field === "allowedRecipients" ? "allowed_recipients" : field] = null;
     }));
     return ok({ updated: args.policy_id, summary: policy.summary, policy });
@@ -185,7 +196,7 @@ export function registerPolicies(server: McpServer, selectedIdentity: (network: 
     const policyId = randomBytes(8).toString("hex");
     const limits = limitsSchema.parse(args);
     const policy: Policy = { ...limits, policyId, network, userId, active: true,
-      allowed_recipients: limits.allowed_recipients?.map(normalize) ?? null, allowed_methods: defaultMethods,
+      allowed_recipients: limits.allowed_recipients ? normalizeAll(limits.allowed_recipients) : null, allowed_methods: defaultMethods,
       day: Math.floor(Date.now()/86400000), month: Math.floor(Date.now()/2592000000), spentToday: 0, spentThisMonth: 0, spentTotal: 0 };
     insert(policy);
     return policyId;
@@ -217,7 +228,11 @@ export function registerPolicies(server: McpServer, selectedIdentity: (network: 
       const method = leg.method ?? pay.method;
       if (!p.allowed_methods.includes(method)) return { leg, reason: "Policy does not allow " + method };
       if (leg.charge > p.perTransaction) return { leg, reason: "Per-payment limit exceeded" };
-      if ((method === "withdraw" || method === "transfer" || method === "private_transfer" || method === "x402_fetch") && p.allowed_recipients !== null && !p.allowed_recipients.includes(method === "private_transfer" || method === "withdraw" ? normalize(leg.recipient) : leg.recipient) && !(leg.seller && p.allowed_recipients.includes(normalize(leg.seller)))) return { leg, reason: "Recipient is not allowed" };
+      if ((method === "withdraw" || method === "transfer" || method === "private_transfer" || method === "x402_fetch") && p.allowed_recipients !== null) {
+        const names = [method === "private_transfer" || method === "withdraw" ? normalize(leg.recipient) : leg.recipient,
+          leg.seller === undefined ? undefined : sellerHost(leg.seller)];
+        if (!names.some(name => name !== undefined && p.allowed_recipients!.includes(name))) return { leg, reason: "Recipient is not allowed" };
+      }
     }
     if (pay.charge > p.perDay - p.spentToday) return { reason: "Daily limit exceeded" };
     if (p.perMonth !== null && pay.charge > p.perMonth - p.spentThisMonth) return { reason: "30-day limit exceeded" };
