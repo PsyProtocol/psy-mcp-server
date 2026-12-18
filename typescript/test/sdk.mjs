@@ -69,12 +69,13 @@ test("broadcast marks only the SDK's definite rejection shapes as rejected", asy
     for (const error of [
       sdk(anchor),
       sdk("stale nonce: chain state advanced while building this tx, please rebuild the tx with the latest state"),
-      sdk(rpc(-32001, mismatch)),
     ]) {
       thrown = error;
       await assert.rejects(provider.broadcastTransaction(proof), { code: "TRANSACTION_REJECTED", cause: error }, error.message);
     }
     for (const error of [
+      // An edge's own "start leaf changed" reply can follow delivery to another edge, so it proves nothing.
+      sdk(rpc(-32001, mismatch)),
       sdk(rpc(-32009, "end cap submitter is busy: delivery is not confirmed")),
       sdk(rpc(-32009, mismatch)),
       sdk(rpc(-32603, mismatch)),

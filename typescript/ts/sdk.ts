@@ -32,14 +32,14 @@ type Signed = Prepared & { signature: string };
 type Proof = Signed & { endcap: string };
 
 // submit_endcap_job_json rejects with Error("Error submitting endcap job: " + the outermost Rust error).
-// Only these shapes mean the EndCap was not delivered: the SDK's two state checks, which run before it
-// sends, and the Realm edge's JSON-RPC reply that the start leaf no longer matches, which the edge
-// raises before it stores anything. A busy reply (-32009), a duplicate ("has already been submitted"),
-// a transport failure and every other error can follow delivery and stay unknown.
+// Only the SDK's own two state checks mean the EndCap was not delivered: they run before the first
+// send, and again only before a retry that follows a refusal the edge gave before storing anything.
+// Every reply from an edge stays unknown, including its "start leaf changed" reply (-32001), which can
+// follow delivery through another edge, as can a busy reply (-32009), a duplicate ("has already been
+// submitted") and a transport failure.
 const definiteRejections = [
   /^Error submitting endcap job: stale trace anchor: user \d+ start_user_leaf_hash changed while proving; /,
   /^Error submitting endcap job: stale nonce: chain state advanced while building this tx, /,
-  /^Error submitting endcap job: submit_end_cap_proof rpc call failed `RpcError \{ code: ServerError\(-32001\), message: "Invalid start_user_leaf_hash, left: /,
 ];
 
 // The SDK's high-level prover is a process singleton. Each operation needs its own network and key lifetime.
