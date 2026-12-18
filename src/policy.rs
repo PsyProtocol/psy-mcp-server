@@ -115,8 +115,9 @@ fn month_index() -> u64 {
 /// "Psy-00001234" and a tool passing user id `1234` mean the same principal.
 ///
 /// Handles the four shapes a Psy payee is named by:
-///   * URL (an x402 seller)      → bare host, port kept (`localhost:8402` and
-///     `localhost:9999` are different sellers)
+///   * URL (an x402 seller)      → the host the HTTP client connects to, with
+///     any non-default port (`localhost:8402` and `localhost:9999` are
+///     different sellers)
 ///   * `Psy-00001234` / `01234`  → the decimal user id, `1234`
 ///   * `0x<hex>` shielded address → lowercase hex; keep `0x` for digit-only
 ///     payloads so an address cannot authorize a decimal user id (or vice versa)
@@ -126,12 +127,36 @@ pub fn normalize_recipient(raw: &str) -> String {
     if s.is_empty() {
         return s;
     }
-    if let Some((_scheme, rest)) = s.split_once("://") {
-        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-        // Strip any userinfo (`user:pass@host`) — the host is the identity.
-        let host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host);
-        return host.trim_end_matches('.').to_string();
+    if let Some(host) = web_host(&s) {
+        // A host that would itself read as another kind of name (a Psy id, a
+        // number, a URL) keeps its whole spelling, so it can only ever match
+        // an allowlist entry written the same way.
+        return if web_host(&host).is_none() && normalize_name(host.clone()) == host { host } else { s };
     }
+    normalize_name(s)
+}
+
+/// The host (plus non-default port) an HTTP or WebSocket client would connect
+/// to for `s`, taken from the same URL parser the client uses. A hand-written
+/// split disagrees with that parser on forms such as `https://a\@b/` and
+/// `https:a/x://b`, and the allowlist must judge the host actually contacted.
+fn web_host(s: &str) -> Option<String> {
+    let url = reqwest::Url::parse(s).ok()?;
+    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
+        return None;
+    }
+    let host = url.host_str()?.trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
+/// Canonical spelling of a name that is not a web URL.
+fn normalize_name(s: String) -> String {
     if let Some(digits) = s.strip_prefix("psy-") {
         if let Ok(n) = digits.parse::<u128>() {
             return n.to_string();

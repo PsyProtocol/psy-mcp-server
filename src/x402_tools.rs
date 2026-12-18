@@ -32,12 +32,18 @@ impl PsyWalletServer {
         if let Err(e) = guard_outbound_url(&a.url) {
             return err_json(e, json!({ "gate": "url" }));
         }
+        // Parse once: the allowlist check and both requests use this value, so
+        // the host that is authorized is the host that is contacted.
+        let url: reqwest::Url = match a.url.parse() {
+            Ok(url) => url,
+            Err(e) => return err_json(format!("bad URL {}: {e}", a.url), json!({ "gate": "url" })),
+        };
         let client = match reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build() {
             Ok(c) => c,
             Err(e) => return err_json(format!("http client: {e}"), json!({ "gate": "fetch" })),
         };
 
-        let first = match client.get(&a.url).send().await {
+        let first = match client.get(url.clone()).send().await {
             Ok(r) => r,
             Err(e) => return err_json(format!("could not reach {}: {e}", a.url), json!({ "gate": "fetch" })),
         };
@@ -114,7 +120,7 @@ impl PsyWalletServer {
         // id its challenge demands payment to, and the host that demanded it.
         // Both come from THIS response, so either one identifies this seller.
         let auth = match self
-            .authorize_wallet_aliases(&network, &a.session, &[&recipient.to_string(), &a.url], charge, "x402_fetch")
+            .authorize_wallet_aliases(&network, &a.session, &[&recipient.to_string(), url.as_str()], charge, "x402_fetch")
             .await
         {
             Ok(auth) => auth,
@@ -160,7 +166,7 @@ impl PsyWalletServer {
 
         // Paid but not yet served: report the receipt either way so the caller
         // can retry by hand rather than pay twice.
-        let retry = client.get(&a.url).header("X-PAYMENT", &header).send().await;
+        let retry = client.get(url.clone()).header("X-PAYMENT", &header).send().await;
         match retry {
             Ok(r) => {
                 let status = r.status().as_u16();
