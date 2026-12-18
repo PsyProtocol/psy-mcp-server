@@ -1611,6 +1611,34 @@ impl PolicyEngine {
         allowed_recipients: Option<Option<Vec<String>>>,
         allowed_methods: Vec<String>,
     ) -> anyhow::Result<()> {
+        self.update_policy_removing(policy_id, per_transaction, per_day, per_month, total_budget, allowed_recipients, allowed_methods, &[])
+    }
+
+    /// `update_policy`, then clear the limits named in `remove` (rmcp cannot
+    /// deliver a JSON null, so naming a limit is how a caller removes it).
+    /// The edit and the removals are one change: one file lock, one reload,
+    /// one save, and an unknown name refuses the whole edit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_policy_removing(
+        &mut self,
+        policy_id: &str,
+        per_transaction: Option<u64>,
+        per_day: Option<u64>,
+        per_month: Option<Option<u64>>,
+        total_budget: Option<Option<u64>>,
+        allowed_recipients: Option<Option<Vec<String>>>,
+        allowed_methods: Vec<String>,
+        remove: &[String],
+    ) -> anyhow::Result<()> {
+        let (mut no_month, mut no_total, mut any_recipient) = (false, false, false);
+        for name in remove {
+            match name.as_str() {
+                "perMonth" | "per_month" | "per_month_nano" => no_month = true,
+                "totalBudget" | "total_budget" | "total_budget_nano" => no_total = true,
+                "allowedRecipients" | "allowed_recipients" => any_recipient = true,
+                _ => anyhow::bail!("unknown limit: {name}"),
+            }
+        }
         let _guard = self.lock_and_reload();
         let policy = self
             .policies
@@ -1635,29 +1663,19 @@ impl PolicyEngine {
         if !allowed_methods.is_empty() {
             policy.allowed_methods = allowed_methods;
         }
-        self.save();
-        Ok(())
-    }
-    /// Explicitly clear named caps (rmcp cannot deliver JSON null, so "pass
-    /// null to clear" is impossible — this is the supported way to remove a cap).
-    pub fn remove_limits(&mut self, policy_id: &str, names: &[String]) -> anyhow::Result<()> {
-        // Called with the policy lock ALREADY held (update_policy); do not
-        // re-lock. lock_and_reload inside would deadlock.
-        let policy = self
-            .policies
-            .get_mut(policy_id)
-            .ok_or_else(|| anyhow::anyhow!("policy not found"))?;
-        for name in names {
-            match name.as_str() {
-                "perMonth" | "per_month" | "per_month_nano" => policy.limits.per_month = None,
-                "totalBudget" | "total_budget" | "total_budget_nano" => policy.limits.total_budget = None,
-                "allowedRecipients" | "allowed_recipients" => policy.allowed_recipients = None,
-                _ => return Err(anyhow::anyhow!("unknown limit: {name}")),
-            }
+        if no_month {
+            policy.limits.per_month = None;
+        }
+        if no_total {
+            policy.limits.total_budget = None;
+        }
+        if any_recipient {
+            policy.allowed_recipients = None;
         }
         self.save();
         Ok(())
     }
+
     pub fn revoke(&mut self, token: &str) -> bool {
         self.sessions.remove(token).is_some()
     }
@@ -2213,18 +2231,22 @@ impl PolicyEngine {
                 denials.push((i, (*recipient).to_string(), *amount, reason));
                 continue;
             }
-            scratch.spent_today = scratch
-                .spent_today
-                .checked_add(*amount)
-                .expect("denial_reason already verified this addition does not overflow");
-            scratch.spent_this_month = scratch
-                .spent_this_month
-                .checked_add(*amount)
-                .expect("denial_reason already verified this addition does not overflow");
-            scratch.spent_total = scratch
-                .spent_total
-                .checked_add(*amount)
-                .expect("denial_reason already verified this addition does not overflow");
+            // denial_reason bounds a counter only where a cap exists, so the
+            // 30-day and lifetime counters of an uncapped policy can still
+            // overflow here. Refuse the leg: a panic would poison the policy
+            // mutex and stop every later tool call.
+            let sums = (
+                scratch.spent_today.checked_add(*amount),
+                scratch.spent_this_month.checked_add(*amount),
+                scratch.spent_total.checked_add(*amount),
+            );
+            let (Some(today), Some(month), Some(total)) = sums else {
+                denials.push((i, (*recipient).to_string(), *amount, "this payment would overflow a spend counter".to_string()));
+                continue;
+            };
+            scratch.spent_today = today;
+            scratch.spent_this_month = month;
+            scratch.spent_total = total;
         }
 
         if !denials.is_empty() {
@@ -2951,6 +2973,65 @@ mod tests {
         );
         // Even a wide-open one: this IS the owner's setup call.
         assert!(e.creation_widens(&open_limits(), &None, &[]).is_none());
+    }
+
+    /// Removing a limit is part of the edit: one locked section, one save,
+    /// and the removal reaches the shared file.
+    #[test]
+    fn an_edit_removes_named_limits_in_the_same_saved_change() {
+        let dir = std::env::temp_dir().join(format!("psy-policy-remove-{}", rand_hex(8)));
+        let mut owner = PolicyEngine::load_or_new(&dir);
+        let mut other = PolicyEngine::load_or_new(&dir);
+        let (limits, recipients, methods) = narrow();
+        let id = owner.create_policy_for(("testnet", 1), "agent", limits, recipients, methods, |_| Ok(())).unwrap();
+        // Another process pauses the policy before the edit lands.
+        other.set_current_wallet("testnet", 1);
+        assert!(other.pause(&id));
+        owner
+            .update_policy_removing(&id, None, Some(3_000_000_000), None, None, None, vec![], &["perMonth".into(), "allowedRecipients".into()])
+            .unwrap();
+        let saved = PolicyEngine::load_or_new(&dir);
+        let policy = &saved.policies[&id];
+        assert_eq!(policy.limits.per_day, 3_000_000_000);
+        assert_eq!(policy.limits.per_month, None);
+        assert_eq!(policy.allowed_recipients, None);
+        assert_eq!(policy.limits.total_budget, Some(20_000_000_000), "a limit not named stays");
+        assert!(!policy.active, "the other process's pause survives the edit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_naming_an_unknown_limit_changes_nothing() {
+        let mut engine = PolicyEngine::new();
+        let (limits, recipients, methods) = narrow();
+        let id = engine.create_policy("agent", limits, recipients, methods);
+        let refused = engine
+            .update_policy_removing(&id, None, Some(3_000_000_000), None, None, None, vec![], &["perMonth".into(), "perYear".into()])
+            .unwrap_err();
+        assert!(refused.to_string().contains("perYear"), "{refused}");
+        let policy = &engine.policies[&id];
+        assert_eq!(policy.limits.per_day, 2_000_000_000, "the cap edit must not land without the removal");
+        assert_eq!(policy.limits.per_month, Some(10_000_000_000));
+    }
+
+    /// With no 30-day or lifetime cap nothing bounds those counters, so the
+    /// batch must refuse an addition that overflows them instead of panicking
+    /// while it holds the policy mutex.
+    #[test]
+    fn a_batch_that_would_overflow_an_uncapped_counter_is_refused() {
+        for counter in ["month", "total"] {
+            let mut engine = PolicyEngine::new();
+            let id = engine.create_policy("agent", open_limits(), None, vec!["transfer".into()]);
+            let (session, _) = engine.issue_session(&id, 60, None).unwrap();
+            let policy = engine.policies.get_mut(&id).unwrap();
+            match counter {
+                "month" => policy.spent_this_month = u64::MAX - 1,
+                _ => policy.spent_total = u64::MAX - 1,
+            }
+            let refused = engine.authorize_batch(&session, &[("1", 1), ("2", 5)], "transfer").unwrap_err().to_string();
+            assert!(refused.contains("nothing was sent") && refused.contains("overflow"), "{counter}: {refused}");
+            assert_eq!(engine.policies[&id].spent_today, 0, "{counter}: a refused batch charges nothing");
+        }
     }
 
     /// Importing a wallet that is already governed must find its policies,

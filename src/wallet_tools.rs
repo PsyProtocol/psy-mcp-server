@@ -607,7 +607,7 @@ impl PsyWalletServer {
             Ok(None) => {}
             Err(e) => return err_json(format!("{e:#}"), json!({ "gate": "args" })),
         }
-        let update_result = policy.update_policy(
+        let update_result = policy.update_policy_removing(
             &a.policy_id,
             a.per_transaction_nano,
             a.per_day_nano,
@@ -615,12 +615,8 @@ impl PsyWalletServer {
             a.total_budget_nano,
             a.allowed_recipients,
             methods,
+            a.remove_limits.as_deref().unwrap_or_default(),
         );
-        if let Ok(()) = &update_result {
-            if let Some(removes) = &a.remove_limits {
-                let _ = policy.remove_limits(&a.policy_id, removes);
-            }
-        }
         match update_result {
             Ok(()) => match policy.describe(&a.policy_id) {
                 Ok(d) => ok_json(json!({ "updated": a.policy_id, "summary": d.summary, "policy": d })),
