@@ -1506,20 +1506,7 @@ pub fn guard_outbound_url(raw: &str) -> Result<(), String> {
     let mut saw_any = false;
     for addr in addrs {
         saw_any = true;
-        let bad = match addr.ip() {
-            std::net::IpAddr::V4(ip) => {
-                ip.is_loopback() || ip.is_private() || ip.is_link_local()
-                    || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast()
-                    || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64) // CGNAT 100.64/10
-            }
-            std::net::IpAddr::V6(ip) => {
-                ip.is_loopback() || ip.is_unspecified() || ip.is_multicast()
-                    || (ip.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-                    || (ip.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-                    || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_private() || v4.is_link_local())
-            }
-        };
-        if bad {
+        if is_forbidden_destination(addr.ip()) {
             return Err(format!(
                 "refusing to fetch {raw}: {host} resolves to a private/internal address ({}) — set PSY_MCP_X402_ALLOW_PRIVATE=1 only for local development",
                 addr.ip()
@@ -1532,6 +1519,55 @@ pub fn guard_outbound_url(raw: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// True when `ip` is not a public unicast address an agent-chosen URL may
+/// reach: loopback, private, link-local, reserved and similar ranges.
+///
+/// An IPv6 address that carries an IPv4 address is also judged by that IPv4
+/// address, because that is where the connection ends up.
+fn is_forbidden_destination(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => is_forbidden_ipv4(ip),
+        std::net::IpAddr::V6(ip) => {
+            let first = ip.segments()[0];
+            ip.is_loopback() || ip.is_unspecified() || ip.is_multicast()
+                || (first & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (first & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (first & 0xffc0) == 0xfec0 // site-local fec0::/10
+                || (first == 0x2001 && ip.segments()[1] == 0x0db8) // documentation 2001:db8::/32
+                || embedded_ipv4(ip).is_some_and(is_forbidden_ipv4)
+        }
+    }
+}
+
+fn is_forbidden_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_multicast() || ip.is_documentation()
+        || a == 0 // "this network" 0.0.0.0/8, including the unspecified address
+        || (a == 100 && (b & 0xc0) == 64) // shared address space (CGNAT) 100.64.0.0/10
+        || (a == 192 && b == 0 && c == 0) // IETF protocol assignments 192.0.0.0/24
+        || (a == 198 && (b & 0xfe) == 18) // benchmarking 198.18.0.0/15
+        || a >= 240 // reserved 240.0.0.0/4, including broadcast
+}
+
+/// The IPv4 address carried inside an IPv6 address, if it has one.
+fn embedded_ipv4(ip: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = ip.segments();
+    let from_words = |high: u16, low: u16| std::net::Ipv4Addr::from((u32::from(high) << 16) | u32::from(low));
+    // IPv4-mapped ::ffff:a.b.c.d and IPv4-compatible ::a.b.c.d.
+    if s[..5] == [0; 5] && (s[5] == 0xffff || s[5] == 0) {
+        return Some(from_words(s[6], s[7]));
+    }
+    // NAT64 well-known prefix 64:ff9b::/96.
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+        return Some(from_words(s[6], s[7]));
+    }
+    // 6to4 2002::/16: the IPv4 address follows the prefix.
+    if s[0] == 0x2002 {
+        return Some(from_words(s[1], s[2]));
+    }
+    None
 }
 
 fn truncate(body: &str) -> String {
@@ -2404,7 +2440,7 @@ mod router_tests {
 
 #[cfg(test)]
 mod url_guard_tests {
-    use super::{guard_outbound_url, resolve_agent_url};
+    use super::{guard_outbound_url, is_forbidden_destination, resolve_agent_url};
 
     // The SSRF guard existed and was applied at exactly ONE of seven
     // agent-supplied URL arguments. The other six let the agent choose the
@@ -2471,6 +2507,50 @@ mod url_guard_tests {
     fn a_malformed_url_is_refused_rather_than_fetched() {
         assert!(resolve_agent_url(Some("not a url"), default_url).is_err());
         assert!(resolve_agent_url(Some(""), default_url).is_err());
+    }
+
+    #[test]
+    fn non_public_addresses_are_forbidden_destinations() {
+        for ip in [
+            // IPv4: loopback, private, link-local, "this network", shared
+            // address space, protocol assignments, benchmarking,
+            // documentation, multicast, reserved, broadcast.
+            "127.0.0.1", "127.255.255.254", "10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1",
+            "169.254.169.254", "0.0.0.0", "0.1.2.3", "100.64.0.1", "100.127.255.255", "192.0.0.1",
+            "198.18.0.1", "198.19.255.255", "192.0.2.1", "198.51.100.1", "203.0.113.1", "224.0.0.1",
+            "239.255.255.255", "240.0.0.1", "255.255.255.255",
+            // IPv6: loopback, unspecified, multicast, unique local,
+            // link-local, site-local, documentation.
+            "::1", "::", "ff02::1", "fc00::1", "fd12:3456::1", "fe80::1", "fec0::1", "2001:db8::1",
+            // IPv4 carried inside IPv6: mapped, compatible, NAT64, 6to4.
+            "::ffff:0.0.0.0", "::ffff:100.64.0.1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254",
+            "::ffff:198.18.0.1", "::ffff:240.0.0.1", "::127.0.0.1", "::10.0.0.1", "64:ff9b::7f00:1",
+            "64:ff9b::a00:1", "2002:7f00:1::", "2002:a00:1::1", "2002:c0a8:101::",
+        ] {
+            let parsed: std::net::IpAddr = ip.parse().unwrap_or_else(|e| panic!("{ip}: {e}"));
+            assert!(is_forbidden_destination(parsed), "{ip} must be refused");
+        }
+    }
+
+    #[test]
+    fn public_addresses_are_allowed_destinations() {
+        for ip in [
+            "1.1.1.1", "8.8.8.8", "100.63.255.255", "100.128.0.1", "172.32.0.1", "198.17.255.255", "198.20.0.1",
+            "223.255.255.255", "2606:4700:4700::1111", "2001:4860:4860::8888",
+            // A public IPv4 address stays public in its IPv6 forms.
+            "::ffff:1.1.1.1", "64:ff9b::808:808", "2002:808:808::1",
+        ] {
+            let parsed: std::net::IpAddr = ip.parse().unwrap_or_else(|e| panic!("{ip}: {e}"));
+            assert!(!is_forbidden_destination(parsed), "{ip} must be allowed");
+        }
+    }
+
+    #[test]
+    fn a_mapped_unspecified_address_in_a_url_is_refused() {
+        // `::ffff:0.0.0.0` reaches the local host on Linux.
+        for u in ["http://[::ffff:0.0.0.0]:8080/", "http://[::ffff:100.64.0.1]/", "http://0.1.2.3/", "http://[64:ff9b::7f00:1]/"] {
+            assert!(guard_outbound_url(u).is_err(), "{u}");
+        }
     }
 }
 
