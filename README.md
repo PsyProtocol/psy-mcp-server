@@ -1,6 +1,6 @@
 # psy_mcp_server
 
-This repository contains two MCP servers. The Rust wallet server builds from the repository root. The [TypeScript server](typescript/README.md) uses the local Psy SDK and currently exposes `get_latest_checkpoint_id`.
+This repository contains two MCP servers. The Rust wallet server builds from the repository root. The [TypeScript server](typescript/README.md) supports wallet operations and Bridge. Run `PSY_INSTALL_TARGET=codex ./install.sh` to register it as `psy-ts`. See [client installation](typescript/README.md#install-for-an-mcp-client) for other targets.
 
 ## Rust server
 

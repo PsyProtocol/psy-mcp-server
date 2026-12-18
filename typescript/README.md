@@ -29,6 +29,42 @@ The TypeScript read server also provides `get_activity`. It accepts a network,
 a limit (default 20, maximum 200), and an optional services_url selected from
 that network's configured api_services_url list.
 
+## Install for an MCP client
+
+Run from the repository root on macOS or Linux with Bash, Node.js 24.5+
+(including npm), native build tools for fs-ext and Python 3.11+.
+
+```bash
+PSY_INSTALL_TARGET=codex ./install.sh
+codex mcp get psy-ts
+```
+
+From the TypeScript directory the equivalent is `npm run install:codex`.
+For another client set `PSY_INSTALL_TARGET` to `claude-code` (default, alias
+`claude-cli`), `claude-desktop`, `cursor` or `workbuddy`. Restart the client and
+check `list_wallets` before signing. The installer preserves the Rust entry
+`psy` and backs up an existing client config with the suffix `.psy-ts.bak`.
+To unregister from Codex run `codex mcp remove psy-ts`.
+
+The launcher at `~/.psy/bin/psy-mcp-ts` uses the checkout's compiled server
+and root `config.json`. Keep the checkout and Node installation in place.
+Reinstall after moving them. A file-based SDK dependency requires the matching
+tarball in `typescript/vendor/`. No release downloads are needed beyond npm
+dependencies. The default network is testnet. For a separate wallet directory:
+
+```bash
+PSY_INSTALL_TARGET=codex PSY_MCP_NETWORK=testnet \
+  PSY_MCP_KEYSTORE_DIR="$HOME/my-psy-wallets" ./install.sh
+```
+
+Set `PSY_CONFIG` to select another config file at install time. The default
+keystore is `~/.psy-mcp-keys`. Override `PSY_MCP_INSTALL_DIR` for the launcher
+and `PSY_MCP_HOME` for the credentials directory (default `~/.psy/mcp-ts`).
+The launcher reads the generated owner token from `owner-token` there. An
+optional nonempty `l1-key` file (mode 600) takes precedence over the server's
+`PSY_MCP_L1_KEY`. Keep both secrets out of client config files.
+Run `bash typescript/scripts/test-install.sh` from the root to test in an isolated home.
+
 ### Wallet backend mode
 
 For the Rust wallet tool set, build the backend from the repository root with
