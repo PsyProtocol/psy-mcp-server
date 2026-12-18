@@ -101,9 +101,14 @@ async fn rpc_call(url: &str, method: &str, params: serde_json::Value) -> RpcOutc
     }
 }
 
+/// A JSON-RPC quantity (`0x` + hex digits) that fits in a u64.
 fn hex_u64(v: &serde_json::Value) -> Result<u64> {
-    let s = v.as_str().ok_or_else(|| anyhow!("expected hex string"))?;
-    Ok(u64::from_str_radix(s.trim_start_matches("0x"), 16)?)
+    let s = v.as_str().ok_or_else(|| anyhow!("expected a hex quantity, got {v}"))?;
+    let digits = s.strip_prefix("0x").ok_or_else(|| anyhow!("quantity `{s}` is not 0x-prefixed"))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("quantity `{s}` is not hex");
+    }
+    u64::from_str_radix(digits, 16).map_err(|e| anyhow!("quantity `{s}` does not fit in 64 bits: {e}"))
 }
 
 fn abi_word_addr(addr: Address) -> [u8; 32] {
@@ -156,8 +161,7 @@ impl L1Client {
             serde_json::json!([{ "to": format!("{token}"), "data": format!("0x{}", hex::encode(data)) }, "latest"]),
         )
         .await?;
-        let s = out.as_str().unwrap_or("0x0");
-        Ok(U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(U256::ZERO))
+        decode_uint_word(&out)
     }
 
     /// ERC20 `balanceOf(us)`.
@@ -170,8 +174,7 @@ impl L1Client {
             serde_json::json!([{ "to": format!("{token}"), "data": format!("0x{}", hex::encode(data)) }, "latest"]),
         )
         .await?;
-        let s = out.as_str().unwrap_or("0x0");
-        Ok(U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(U256::ZERO))
+        decode_uint_word(&out)
     }
 
     /// A contract view returning one uint (e.g. `pendingDepositCount()`).
@@ -183,7 +186,8 @@ impl L1Client {
             serde_json::json!([{ "to": format!("{to}"), "data": format!("0x{}", hex::encode(data)) }, "latest"]),
         )
         .await?;
-        hex_u64(&out)
+        let value = decode_uint_word(&out)?;
+        u64::try_from(value).map_err(|_| anyhow!("{signature} returned {value}, which does not fit in 64 bits"))
     }
 
     /// `claimedNullifiers(bytes32)` on the destination Bridge. `nullifier` is
@@ -437,10 +441,22 @@ pub fn deposit_index_from_receipt(receipt: &serde_json::Value, bridge: Address, 
     }
 }
 
+/// Strict decoder for an eth_call result that is one uint: `0x` + exactly 64
+/// hex digits. Anything else is an error, never zero: an empty `0x` is what
+/// a call to an address with no code returns, and reading it as a zero
+/// balance or allowance would hide the wrong address.
+fn decode_uint_word(v: &serde_json::Value) -> Result<U256> {
+    let s = v.as_str().ok_or_else(|| anyhow!("eth_call returned {v}, not a hex word"))?;
+    let raw = s.strip_prefix("0x").ok_or_else(|| anyhow!("eth_call result `{s}` is not 0x-prefixed"))?;
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("eth_call result `{s}` is not a 32-byte word");
+    }
+    U256::from_str_radix(raw, 16).map_err(|e| anyhow!("eth_call result `{s}` is not hex: {e}"))
+}
+
 /// Strict bool-word decoder for one-word eth_call results: `0x` + exactly 64
-/// hex digits encoding 0 or 1. Deliberately stricter than erc20_allowance's
-/// `unwrap_or` default — a malformed response must refuse the burn, never
-/// read as "unclaimed".
+/// hex digits encoding 0 or 1. A malformed response must refuse the burn,
+/// never read as "unclaimed".
 fn decode_bool_word(v: &serde_json::Value) -> Result<bool> {
     let s = v.as_str().ok_or_else(|| anyhow!("eth_call returned {v}, not a hex bool word"))?;
     let raw = s.strip_prefix("0x").ok_or_else(|| anyhow!("eth_call bool word `{s}` is not 0x-prefixed"))?;
@@ -547,6 +563,94 @@ pub(crate) mod tests {
         for bad in &bads {
             assert!(decode_bool_word(bad).is_err(), "{bad} must be refused");
         }
+    }
+
+    fn word(value: u64) -> serde_json::Value {
+        serde_json::json!(format!("0x{value:064x}"))
+    }
+
+    /// Values that are not one 32-byte hex word.
+    fn malformed_words() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!("0x"),                              // a call to an address with no code
+            serde_json::json!(""),
+            serde_json::json!("0x5"),                             // not a full word
+            serde_json::json!(format!("0x{}", "0".repeat(63))),
+            serde_json::json!(format!("0x{}", "0".repeat(65))),
+            serde_json::json!(format!("0x{}", "g".repeat(64))),   // not hex
+            serde_json::json!("0".repeat(64)),                    // missing 0x
+            serde_json::json!(null),
+            serde_json::json!(5u8),
+            serde_json::json!({}),
+        ]
+    }
+
+    #[test]
+    fn a_uint_word_decodes_only_from_a_full_hex_word() {
+        assert_eq!(decode_uint_word(&word(0)).unwrap(), U256::ZERO);
+        assert_eq!(decode_uint_word(&word(1_000_000)).unwrap(), U256::from(1_000_000u64));
+        assert_eq!(decode_uint_word(&serde_json::json!(format!("0x{}", "f".repeat(64)))).unwrap(), U256::MAX);
+        for bad in malformed_words() {
+            assert!(decode_uint_word(&bad).is_err(), "{bad} must be an error, not zero");
+        }
+    }
+
+    #[test]
+    fn a_quantity_decodes_only_from_prefixed_hex() {
+        assert_eq!(hex_u64(&serde_json::json!("0x0")).unwrap(), 0);
+        assert_eq!(hex_u64(&serde_json::json!("0x1")).unwrap(), 1);
+        assert_eq!(hex_u64(&serde_json::json!("0xaa36a7")).unwrap(), 11_155_111);
+        assert_eq!(hex_u64(&serde_json::json!("0xffffffffffffffff")).unwrap(), u64::MAX);
+        let bads = [
+            serde_json::json!("0x"),
+            serde_json::json!(""),
+            serde_json::json!("1"),                    // missing 0x
+            serde_json::json!("0x+1"),
+            serde_json::json!("0x0x1"),
+            serde_json::json!("0xzz"),
+            serde_json::json!("0x10000000000000000"), // exceeds u64
+            serde_json::json!(null),
+            serde_json::json!(1u8),
+        ];
+        for bad in &bads {
+            assert!(hex_u64(bad).is_err(), "{bad} must be an error");
+        }
+    }
+
+    #[tokio::test]
+    async fn token_reads_decode_a_valid_word() {
+        let (url, _) = spawn_json_rpc_fixture(|_| rpc_ok(word(42)));
+        let client = L1Client::read_only(url);
+        assert_eq!(client.erc20_balance(test_bridge()).await.unwrap(), U256::from(42u64));
+        assert_eq!(client.erc20_allowance(test_bridge(), test_bridge()).await.unwrap(), U256::from(42u64));
+        assert_eq!(client.call_u64(test_bridge(), "provedDepositCount()").await.unwrap(), 42);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_token_read_is_an_error_not_zero() {
+        for bad in malformed_words() {
+            let shown = bad.to_string();
+            let (url, _) = spawn_json_rpc_fixture(move |_| rpc_ok(bad.clone()));
+            let client = L1Client::read_only(url);
+            assert!(client.erc20_balance(test_bridge()).await.is_err(), "balance {shown}");
+            assert!(client.erc20_allowance(test_bridge(), test_bridge()).await.is_err(), "allowance {shown}");
+            assert!(client.call_u64(test_bridge(), "provedDepositCount()").await.is_err(), "count {shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_token_read_is_an_error_not_zero() {
+        let (url, _) = spawn_json_rpc_fixture(|_| rpc_err("execution reverted"));
+        let client = L1Client::read_only(url);
+        assert!(client.erc20_balance(test_bridge()).await.is_err());
+        assert!(client.erc20_allowance(test_bridge(), test_bridge()).await.is_err());
+        assert!(client.call_u64(test_bridge(), "provedDepositCount()").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_count_wider_than_u64_is_an_error() {
+        let (url, _) = spawn_json_rpc_fixture(|_| rpc_ok(serde_json::json!(format!("0x{}", "f".repeat(64)))));
+        assert!(L1Client::read_only(url).call_u64(test_bridge(), "provedDepositCount()").await.is_err());
     }
 
     #[tokio::test]

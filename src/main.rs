@@ -1638,6 +1638,21 @@ async fn confirm_deposit_index(
     Ok(())
 }
 
+/// The bridge's `provedDepositCount()`. A failed read is an error of its own:
+/// reporting it as zero would tell the caller the deposit is still being
+/// proved when nothing is known about it.
+async fn read_proved_deposit_count(
+    l1: &crate::l1::L1Client,
+    bridge: alloy_primitives::Address,
+) -> Result<u64, (String, serde_json::Value)> {
+    l1.call_u64(bridge, "provedDepositCount()").await.map_err(|e| {
+        (
+            format!("could not read the bridge's proved deposit count from L1: {e:#}; retry shortly"),
+            json!({ "gate": "l1" }),
+        )
+    })
+}
+
 /// Load a persisted deposit note and its services merkle proof, or explain
 /// why it is not claimable yet. Shared by `claim_deposit` and `claim_batch`.
 async fn load_claimable_deposit(
@@ -1711,10 +1726,7 @@ async fn load_claimable_deposit(
     if !note.index_confirmed {
         confirm_deposit_index(&l1, bridge, &mut note, &dir).await?;
     }
-    let proved = l1
-        .call_u64(bridge, "provedDepositCount()")
-        .await
-        .unwrap_or(0);
+    let proved = read_proved_deposit_count(&l1, bridge).await?;
     if proved <= note.expected_deposit_index {
         return Err((
             format!(
@@ -2550,6 +2562,38 @@ mod url_guard_tests {
         // `::ffff:0.0.0.0` reaches the local host on Linux.
         for u in ["http://[::ffff:0.0.0.0]:8080/", "http://[::ffff:100.64.0.1]/", "http://0.1.2.3/", "http://[64:ff9b::7f00:1]/"] {
             assert!(guard_outbound_url(u).is_err(), "{u}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proved_count_tests {
+    use super::read_proved_deposit_count;
+    use crate::l1::tests::{rpc_err, rpc_ok, spawn_json_rpc_fixture};
+    use crate::l1::L1Client;
+
+    fn bridge() -> alloy_primitives::Address {
+        "0x00000000000000000000000000000000000000b2".parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_proved_count_is_read_from_the_bridge() {
+        let (url, _) = spawn_json_rpc_fixture(|_| rpc_ok(serde_json::json!(format!("0x{:064x}", 7))));
+        assert_eq!(read_proved_deposit_count(&L1Client::read_only(url), bridge()).await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_is_reported_as_a_failed_read_not_as_zero_proved() {
+        let failing: [fn() -> serde_json::Value; 2] =
+            [|| rpc_err("header not found"), || rpc_ok(serde_json::json!("0x"))];
+        for answer in failing {
+            let (url, _) = spawn_json_rpc_fixture(move |_| answer());
+            let (message, extra) = read_proved_deposit_count(&L1Client::read_only(url), bridge())
+                .await
+                .expect_err("a failed read must not read as a count");
+            assert!(message.contains("could not read"), "{message}");
+            assert!(!message.contains("relayer"), "a read failure says nothing about the relayer: {message}");
+            assert_eq!(extra["gate"], "l1");
         }
     }
 }
