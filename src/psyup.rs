@@ -146,9 +146,22 @@ pub fn run_psyup(
     let mut text = String::from_utf8_lossy(&output.stdout).to_string();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     if text.len() > OUTPUT_CAP {
-        text = format!("…(truncated, {} bytes)…\n{}", text.len(), &text[text.len() - OUTPUT_CAP..]);
+        text = format!("…(truncated, {} bytes)…\n{}", text.len(), tail_within(&text, OUTPUT_CAP));
     }
     Ok((output.status.success(), text.trim_end().to_string()))
+}
+
+/// The longest suffix of `text` that is at most `cap` bytes and starts on a
+/// character boundary: a character straddling the cut is dropped, not split.
+fn tail_within(text: &str, cap: usize) -> &str {
+    if text.len() <= cap {
+        return text;
+    }
+    let mut start = text.len() - cap;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
 }
 
 #[cfg(test)]
@@ -163,6 +176,26 @@ mod tests {
         for bad in ["a/b", ".", "..", "a b", "a;rm", "$(x)", "a.b", "", "a\x00b", "x".repeat(65).as_str()] {
             assert!(!valid_project_name(bad), "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn output_tail_never_splits_a_multi_byte_character() {
+        // 3-byte characters with a cap that is not a multiple of 3: the byte
+        // offset `len - cap` lands inside a character.
+        let text = format!("{}END", "€".repeat(OUTPUT_CAP));
+        let tail = tail_within(&text, OUTPUT_CAP);
+        assert!(tail.len() <= OUTPUT_CAP);
+        assert!(tail.len() > OUTPUT_CAP - 4, "at most one partial character is dropped");
+        assert!(tail.ends_with("€END"), "the end of the output is kept");
+        assert!(text.ends_with(tail));
+    }
+
+    #[test]
+    fn output_tail_keeps_short_and_ascii_output_exact() {
+        assert_eq!(tail_within("short", 16), "short");
+        assert_eq!(tail_within("0123456789", 4), "6789");
+        assert_eq!(tail_within("", 4), "");
+        assert_eq!(tail_within("€", 1), "", "a character wider than the cap is dropped whole");
     }
 
     #[test]
