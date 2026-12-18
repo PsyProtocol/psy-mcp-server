@@ -186,7 +186,7 @@ export function registerPolicies(server: McpServer, selectedIdentity: (network: 
       if (args.total_budget_nano !== undefined) p.totalBudget = args.total_budget_nano;
       if (args.perMonth !== undefined) p.perMonth = args.perMonth;
       if (args.totalBudget !== undefined) p.totalBudget = args.totalBudget;
-      if (args.allowed_methods?.length) p.allowed_methods = args.allowed_methods;
+      if (args.allowed_methods !== undefined) p.allowed_methods = args.allowed_methods;
       if (args.allowed_recipients !== undefined) p.allowed_recipients = args.allowed_recipients ? normalizeAll(args.allowed_recipients) : null;
       for (const field of args.remove_limits ?? []) p[field === "allowedRecipients" ? "allowed_recipients" : field] = null;
     }));

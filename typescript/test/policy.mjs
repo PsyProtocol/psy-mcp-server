@@ -429,6 +429,11 @@ test("wallet policies persist across clients and sessions require host approval"
     assert.equal(restored.name,"Restored");
     const envLoad = await one("prepare_create_wallet",{mode:"load",private_key_env:"PSY_MCP_WALLET_KEY",fingerprint:fp});
     assert.equal((await one("execute_create_wallet",{confirmation_token:envLoad.confirmation_token})).fingerprint,fp);
+    const methodsBefore = (await two("describe_policy",id)).policy.allowedMethods;
+    assert.deepEqual((await two("update_policy",{...id,perDay:2000000000})).policy.allowedMethods,methodsBefore);
+    assert.equal((await one("prepare_claim_all",{...id,sender_user_ids:[12]})).status,"prepared");
+    assert.deepEqual((await two("update_policy",{...id,allowed_methods:[]})).policy.allowedMethods,[]);
+    assert.match((await one("prepare_claim_all",{...id,sender_user_ids:[12]})).error,/Policy does not allow claim/);
     await Promise.all(clients.splice(0).map(c => c.close()));
     const restarted = await start();
     assert.equal((await restarted("describe_policy", id)).policy.perDay, 2000000000);

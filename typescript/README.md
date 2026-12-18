@@ -111,7 +111,8 @@ starting this version. Its first policy access imports missing IDs from
 complete. Existing IDs in the shared JSON retain their limits and counters.
 Use `describe_policy` to inspect a policy, `pause_policy` to stop it, and
 `resume_policy` or `update_policy` with host approval to change its authority.
-Omitted limits survive partial edits. An empty recipient list allows no payees.
+Omitted limits survive partial edits. An empty recipient list allows no payees
+and an empty `allowed_methods` list allows no methods.
 A recipient entry written as an `http` or `https` URL names an x402 seller by
 host and non-default port. The server compares it with the host of the parsed
 URL it sends the request to. An entry that looks like a URL and does not parse
