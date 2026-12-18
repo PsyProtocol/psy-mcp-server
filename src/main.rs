@@ -997,10 +997,9 @@ impl PsyWalletServer {
                 "inputs": a.inputs, "endUserLeafHash": leaf,
                 "note": "Call submitted with a real proof — watch the tx on the explorer.",
             })),
-            Err(e) => {
-                self.policy.lock().unwrap().refund(&auth, CONTRACT_POLICY_CHARGE_NANO);
-                err_json(format!("call failed: {e:#}"), json!({ "gate": "execute" }))
-            }
+            Err(e) => claims_tools::spend_failure(
+                "call", &e, &mut self.policy.lock().unwrap(), [(&auth, CONTRACT_POLICY_CHARGE_NANO)], json!({}),
+            ),
         }
     }
 

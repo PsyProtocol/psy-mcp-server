@@ -138,8 +138,9 @@ impl PsyWalletServer {
         let tx_hash = match transfer {
             Ok(h) => h,
             Err(e) => {
-                self.policy.lock().unwrap().refund(&auth, charge);
-                return err_json(format!("payment failed: {e:#}"), json!({ "gate": "execute" }));
+                return crate::claims_tools::spend_failure(
+                    "payment", &e, &mut self.policy.lock().unwrap(), [(&auth, charge)], json!({ "paid": false }),
+                )
             }
         };
         let payer = state.wallet.current_user(&network).await.map(|u| u.user_id).unwrap_or(0);

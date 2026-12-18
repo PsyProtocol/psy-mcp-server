@@ -1,6 +1,42 @@
 use super::*;
 use crate::wallet_network;
 
+/// Close out a spend whose engine call returned an error.
+///
+/// `EndCapSubmissionError` is raised only after the End Cap was sent, so the
+/// transaction may be stored even though no reply arrived. Those charges stay
+/// and the caller is told the outcome is unknown: handing the headroom back
+/// would let a retry pay twice under one charge. Any other error happened
+/// before the send, so the charges are refunded.
+pub(crate) fn spend_failure<'a>(
+    what: &str,
+    error: &anyhow::Error,
+    policy: &mut PolicyEngine,
+    charges: impl IntoIterator<Item = (&'a policy::Authorization, u64)>,
+    mut extra: serde_json::Value,
+) -> Result<CallToolResult, McpError> {
+    let submission = error.chain().find_map(|cause| cause.downcast_ref::<psy_prover::session::EndCapSubmissionError>());
+    if !extra.is_object() {
+        extra = json!({});
+    }
+    extra["gate"] = json!("execute");
+    match submission {
+        Some(submission) => {
+            extra["submitted"] = json!("unknown");
+            extra["endUserLeafHash"] = json!(submission.end_user_leaf_hash.to_string());
+            extra["note"] = json!("The transaction may have been accepted. Check inclusion before retrying; the policy charge is kept.");
+            err_json(format!("{what} submission outcome is unknown: {error:#}"), extra)
+        }
+        None => {
+            for (auth, charge) in charges {
+                policy.refund(auth, charge);
+            }
+            extra["submitted"] = json!(false);
+            err_json(format!("{what} failed: {error:#}"), extra)
+        }
+    }
+}
+
 async fn probe_endpoint(kind: &'static str, url: String) -> serde_json::Value {
     let parsed = match reqwest::Url::parse(&url) {
         Ok(parsed) => parsed,
@@ -270,12 +306,7 @@ impl PsyWalletServer {
             Ok(leaf) => {
                 ok_json(json!({ "submitted": true, "endUserLeafHash": leaf, "toUserId": a.to_user_id, "amount": a.amount_nano, "token": a.token }))
             }
-            Err(e) => {
-                // The spend never settled — give the headroom back, or a flaky
-                // chain burns the daily budget with failures.
-                self.policy.lock().unwrap().refund(&auth, charge);
-                err_json(format!("transfer failed: {e:#}"), json!({ "gate": "execute" }))
-            }
+            Err(e) => spend_failure("transfer", &e, &mut self.policy.lock().unwrap(), [(&auth, charge)], json!({})),
         }
     }
 
@@ -349,12 +380,7 @@ impl PsyWalletServer {
                 "token": a.token,
                 "note": "One proof, one fee, one transaction.",
             })),
-            Err(e) => {
-                // Nothing settled — hand the whole batch's headroom back, or a
-                // flaky chain burns the daily budget on payments that failed.
-                self.policy.lock().unwrap().refund(&auth, total_nano);
-                err_json(format!("batch transfer failed: {e:#}"), json!({ "gate": "execute", "sent": false }))
-            }
+            Err(e) => spend_failure("batch transfer", &e, &mut self.policy.lock().unwrap(), [(&auth, total_nano)], json!({})),
         }
     }
 
@@ -1515,13 +1541,12 @@ impl PsyWalletServer {
                 if !submitted {
                     release_unsent(&reserved_withdrawals);
                 }
-                for (auth, chg) in spent_auths.drain(..) {
-                    self.policy.lock().unwrap().refund(&auth, chg);
-                }
-                err_json(
-                    format!("claim_batch failed: {e:#}"),
+                spend_failure(
+                    "claim_batch",
+                    &e,
+                    &mut self.policy.lock().unwrap(),
+                    spent_auths.iter().map(|(auth, charge)| (auth, *charge)),
                     json!({
-                        "gate": "execute",
                         // Pre-submit failures may pin these nonces again. An uncertain
                         // submission keeps the reservation, so pinning them again is refused.
                         "withdrawReservationHeld": submitted,
@@ -1818,5 +1843,46 @@ mod destination_preflight_tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         drop(listener); // free the port so the connect fails
         assert!(destination_l1_client(url, TEST_BRIDGE.parse().unwrap(), 0, 1).await.is_err());
+    }
+
+    fn charged(amount: u64) -> (PolicyEngine, String, policy::Authorization) {
+        let mut policy = PolicyEngine::new();
+        policy.set_current_wallet("localhost", 42);
+        let policy_id = policy.create_policy("test", Limits { per_transaction: amount, per_day: amount,
+            per_month: None, total_budget: None }, None, vec!["transfer".into()]);
+        policy.authorize_auto_session(&AuthorizeAutoSessionArgs { network: "localhost".into(), user_id: 42,
+            policy_id, operations: Some(vec!["transfer".into()]), ttl_minutes: 1, max_session_total: amount }).unwrap();
+        let session = policy.auto_session_for("transfer").unwrap().session;
+        let auth = policy.authorize(&session, "7", amount, "transfer").unwrap();
+        (policy, session, auth)
+    }
+
+    fn body(result: CallToolResult) -> serde_json::Value {
+        serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
+    }
+
+    #[test]
+    fn a_spend_that_failed_before_submission_is_refunded() {
+        let (mut policy, session, auth) = charged(75);
+        let error = anyhow::anyhow!("stale nonce");
+        let out = body(spend_failure("transfer", &error, &mut policy, [(&auth, 75)], json!({})).unwrap());
+        assert_eq!(out["submitted"], false);
+        assert_eq!(out["gate"], "execute");
+        assert_eq!(policy.budget(&session).unwrap().spent_total, 0);
+    }
+
+    #[test]
+    fn a_spend_with_an_unknown_submission_outcome_keeps_its_charge() {
+        let (mut policy, session, auth) = charged(75);
+        // The engine wraps every failure after the End Cap was sent, and callers add context on top.
+        let error = anyhow::Error::from(psy_prover::session::EndCapSubmissionError {
+            end_user_leaf_hash: Default::default(), contract_slot_updates: vec![],
+            source: anyhow::anyhow!("lost response"),
+        }).context("transfer");
+        let out = body(spend_failure("transfer", &error, &mut policy, [(&auth, 75)], json!({ "toUserId": 7 })).unwrap());
+        assert_eq!(out["submitted"], "unknown");
+        assert!(out["endUserLeafHash"].is_string());
+        assert_eq!(out["toUserId"], 7, "caller fields survive");
+        assert_eq!(policy.budget(&session).unwrap().spent_total, 75, "a retry must not get the headroom back");
     }
 }
