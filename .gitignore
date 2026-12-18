@@ -1,0 +1,4 @@
+/target/
+__pycache__/
+/dashboard/.dash-keys/
+.psy-mcp-keys/

@@ -1,0 +1,98 @@
+[package]
+name = "psy_mcp_server"
+version = "0.1.0"
+edition = "2021"
+description = "Model Context Protocol server for the Psy wallet — exposes WalletSession's real capabilities (register, transfer, private transfer, claim/UPS) to AI agents under human-set spending policy."
+
+[[bin]]
+name = "psy-mcp-server"
+path = "src/main.rs"
+
+[dependencies]
+# ── Psy wallet engine (the whole point: real proving via WalletSession) ──
+# default-features = false keeps the `gnark-wrap` (Go/cgo Groth16) feature OFF:
+# nothing here does L1 wrapping, and pulling it in would make a clean-machine
+# build require Go 1.22+/cgo plus a ../gnark-plonky2-verifier sibling checkout.
+# Same reason psy_user_cli opts out.
+psy_prover = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616", default-features = false }
+psy_provider = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_client_common = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_client_data = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_config = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_crypto = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_dpn_circuit = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_common_circuit = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+
+# ── Field / proof types ──
+plonky2 = { git = "https://www.github.com/PsyProtocol/plonky2-hwa", rev = "44bdce6d841b28e34f3e57e1e656711b779e51b7", features = ["ts-rs"] }
+
+# ── Cross-process advisory file locking ──
+# Two servers legitimately share one keystore dir (the owner dashboard spawns
+# its own child; the agent host spawns another), and both mutate policies.json.
+# Without a lock their read-modify-write cycles lose each other's updates —
+# a pause gets rewritten to active, and spend counters double.
+fs2 = "0.4"
+
+# ── MCP transport (official Rust SDK) ──
+rmcp = { version = "0.2", features = ["server", "transport-io", "macros"] }
+
+# ── Nostr note delivery (NIP-59 gift wrap + NIP-44 v2), matching the shipped
+#    web wallet's format so recipient wallets can drain the note ──
+nostr = { version = "0.44", default-features = false, features = ["std", "nip44", "nip59"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3.28"
+
+# ── HTTPS for chain RPC ──
+# The workspace declares reqwest with `default-features = false` and NO TLS
+# feature; binaries with a large dependency graph get TLS switched on by feature
+# unification from some other crate. This crate's graph is small, so without an
+# explicit opt-in reqwest is built with no TLS backend and EVERY https:// chain
+# call fails instantly (`is_connect=true`, no DNS/TCP attempt) — i.e. the server
+# could only ever reach a plain-HTTP local devnet, never staging or mainnet.
+# We depend on reqwest solely to turn this feature on for the whole graph.
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "gzip", "rustls-tls-webpki-roots"] }
+
+# ── Runtime (features are additive on top of the workspace base set) ──
+tokio = { version = "1.47.0", default-features = false, features = ["macros", "rt", "sync", "time", "io-util", "rt-multi-thread", "io-std", "signal"] }
+serde = { version = "1.0.193", features = ["derive"] }
+serde_json = "1.0"
+base64 = "0.22"
+bincode = { version = "=1.3.3" }
+hex = "0.4.3"
+alloy-primitives = { version = "1.3.1", features = ["getrandom", "rand", "map-fxhash", "map-foldhash"] }
+alloy-consensus = "=1.6.3"
+alloy-eips = "=1.6.3"
+alloy-signer = { version = "=1.6.3", default-features = false }
+alloy-signer-local = { version = "=1.6.3", features = ["mnemonic", "keystore"] }
+
+anyhow = "1.0.75"
+tracing = "0.1.40"
+tracing-subscriber = { version = "0.3.20", features = ["std", "env-filter", "json", "chrono", "ansi"] }
+rand = "0.8.5"
+sha2 = "0.10.8"
+schemars = "0.8"
+
+[dev-dependencies]
+tempfile = "3.19"
+
+[patch."https://github.com/PsyProtocol/plonky2-hwa"]
+plonky2 = { git = "https://www.github.com/PsyProtocol/plonky2-hwa", rev = "44bdce6d841b28e34f3e57e1e656711b779e51b7" }
+plonky2_field = { git = "https://www.github.com/PsyProtocol/plonky2-hwa", rev = "44bdce6d841b28e34f3e57e1e656711b779e51b7" }
+plonky2_maybe_rayon = { git = "https://www.github.com/PsyProtocol/plonky2-hwa", rev = "44bdce6d841b28e34f3e57e1e656711b779e51b7" }
+plonky2_util = { git = "https://www.github.com/PsyProtocol/plonky2-hwa", rev = "44bdce6d841b28e34f3e57e1e656711b779e51b7" }
+
+# Compiler crates declare these packages against the published node revision.
+# Resolve them to the pinned wallet revision so the prover and compiler share one type graph.
+[patch."https://github.com/PsyProtocol/psy-node.git"]
+psy_vm = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_crypto = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_data = { package = "psy_client_data", git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_common_core = { package = "psy_client_common", git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_config = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_prover = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_common_circuit = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_dpn_circuit = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_ups_circuit = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+psy_network_circuit = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+kvq = { git = "https://www.github.com/PsyProtocol/psy-node.git", rev = "de694ff2c234989e842e9af5dfea031558773616" }
+
