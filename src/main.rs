@@ -1753,7 +1753,7 @@ impl PsyWalletServer {
             }
         } else { None };
         if matches!(requested_name.as_str(), "issue_session" | "select_wallet" | "update_policy" | "resume_policy") {
-            let details = json!(args);
+            let mut details = json!(args);
             let validated = match requested_name.as_str() {
                 "issue_session" => validate_arguments::<IssueSessionArgs>(details.clone()),
                 "select_wallet" => validate_arguments::<SelectWalletArgs>(details.clone()),
@@ -1781,6 +1781,24 @@ impl PsyWalletServer {
                 };
                 if requested_name == "issue_session" && (!policy.active || details["ttl_minutes"].as_u64() == Some(0)) {
                     return err_json("session requires an active policy and positive TTL", json!({"gate":"policy","submitted":false}));
+                }
+                if requested_name == "update_policy" {
+                    // Tell the owner what the edit loosens before asking: the raw
+                    // arguments alone do not show it (a null there removes a cap).
+                    let edit = match serde_json::from_value::<UpdatePolicyArgs>(details.clone()) {
+                        Ok(edit) => edit,
+                        Err(e) => return err_json(e, json!({"gate": "args", "submitted": false})),
+                    };
+                    let widens = self.policy.lock().unwrap().update_widens(
+                        &edit.policy_id, edit.per_transaction_nano, edit.per_day_nano, edit.per_month_nano,
+                        edit.total_budget_nano, &edit.allowed_recipients, &edit.allowed_methods.clone().unwrap_or_default(),
+                    );
+                    let widens = match widens {
+                        Ok(widens) => widens,
+                        Err(e) => return err_json(format!("{e:#}"), json!({"gate": "args", "submitted": false})),
+                    };
+                    details["effect"] = json!(owner_approval::policy_update_effect(
+                        widens.as_deref(), edit.remove_limits.as_deref().unwrap_or_default()));
                 }
             }
             if let Err(reason) = owner_approval::confirm(&requested_name, &details).await {
@@ -1908,6 +1926,9 @@ impl PsyWalletServer {
             }
             if let Some(policy_id) = &policy_id {
                 summary["policyId"] = json!(policy_id);
+            }
+            if let Some(effect) = owner_approval::spend_summary(&charges) {
+                summary["effect"] = json!(effect);
             }
             if let Some(source) = arguments.get("private_key_env") {
                 summary["private_key_env"] = source.clone();

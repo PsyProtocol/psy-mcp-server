@@ -95,6 +95,9 @@ pub(super) fn validator(operation: &str) -> Option<Validate> {
         },
         "claim_batch" => |v| {
             let a: ClaimBatchArgs = from_value(v)?;
+            // One approval must not spend through an open-ended list of legs.
+            ensure!(a.transfers.len() + a.withdraws.len() <= policy::MAX_BATCH_PAYMENTS,
+                "a batch carries at most {} payments (transfers plus withdrawals)", policy::MAX_BATCH_PAYMENTS);
             let mut legs = Vec::new();
             if !a.public_claims.is_empty() { legs.push(PolicyCharge::wallet("claim", 0)); }
             if !a.backup_paths.is_empty() || !a.deposit_indices.is_empty() || !a.deposit_refs.is_empty() {
@@ -145,6 +148,16 @@ pub(super) fn validator(operation: &str) -> Option<Validate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mixed_batch_carries_at_most_the_batch_payment_limit() {
+        let transfer = |id: u64| serde_json::json!({"to_user_id": id, "amount": 1, "token": "PSY"});
+        let batch = |count: u64| serde_json::json!({"session": "", "transfers": (1..=count).map(transfer).collect::<Vec<_>>()});
+        let validate = validator("claim_batch").unwrap();
+        assert_eq!(validate(batch(policy::MAX_BATCH_PAYMENTS as u64)).unwrap().len(), policy::MAX_BATCH_PAYMENTS);
+        let refused = validate(batch(policy::MAX_BATCH_PAYMENTS as u64 + 1)).map(|legs| legs.len()).unwrap_err().to_string();
+        assert!(refused.contains("at most"), "{refused}");
+    }
 
     #[test]
     fn valid_manual_arguments_decode_for_every_transaction() {
