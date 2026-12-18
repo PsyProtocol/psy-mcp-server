@@ -17,6 +17,9 @@ mod network;
 #[path = "../src/policy.rs"]
 mod policy;
 #[allow(dead_code, unused_imports)]
+#[path = "../src/services_http.rs"]
+mod services_http;
+#[allow(dead_code, unused_imports)]
 #[path = "../src/wallet.rs"]
 mod wallet;
 

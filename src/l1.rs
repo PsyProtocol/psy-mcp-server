@@ -26,17 +26,32 @@ pub struct L1Client {
     pub rpc_url: String,
 }
 
-async fn rpc(url: &str, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+/// Largest JSON-RPC response accepted from an L1 node. The calls made here
+/// return a word, a fee history or one receipt.
+const MAX_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// POST one JSON-RPC request and return the decoded reply, error object or
+/// not. The shared client bounds the wait and follows no redirect.
+async fn post_json_rpc(url: &str, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
     let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    let resp: serde_json::Value = reqwest::Client::new()
+    let response = crate::services_http::client()?
         .post(url)
         .json(&body)
         .send()
         .await
-        .with_context(|| format!("L1 rpc {url} unreachable"))?
-        .json()
+        .with_context(|| format!("L1 rpc {url} unreachable"))?;
+    anyhow::ensure!(
+        !response.status().is_redirection(),
+        "L1 rpc {url} answered HTTP {} (a redirect); configure the final RPC URL directly",
+        response.status().as_u16()
+    );
+    crate::services_http::read_json_capped(response, MAX_RPC_RESPONSE_BYTES)
         .await
-        .context("L1 rpc returned non-JSON")?;
+        .context("L1 rpc returned no usable JSON")
+}
+
+async fn rpc(url: &str, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    let resp = post_json_rpc(url, method, params).await?;
     if let Some(err) = resp.get("error") {
         bail!("{method}: {err}");
     }
@@ -73,14 +88,9 @@ enum RpcOutcome {
 }
 
 async fn rpc_call(url: &str, method: &str, params: serde_json::Value) -> RpcOutcome {
-    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    let resp = match reqwest::Client::new().post(url).json(&body).send().await {
+    let resp = match post_json_rpc(url, method, params).await {
         Ok(resp) => resp,
-        Err(e) => return RpcOutcome::Unreachable(anyhow!(e).context(format!("L1 rpc {method} unreachable"))),
-    };
-    let resp: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(e) => return RpcOutcome::Unreachable(anyhow!(e).context("L1 rpc returned non-JSON")),
+        Err(e) => return RpcOutcome::Unreachable(e),
     };
     if let Some(err) = resp.get("error") {
         return RpcOutcome::Rejected(err.to_string());
@@ -640,6 +650,16 @@ pub(crate) mod tests {
         assert!(matches!(rpc_call(&url, "eth_sendRawTransaction", serde_json::json!(["ok"])).await, RpcOutcome::Result(_)));
         // Nothing listens on port 9: no answer at all.
         assert!(matches!(rpc_call("http://127.0.0.1:9", "eth_sendRawTransaction", serde_json::json!([])).await, RpcOutcome::Unreachable(_)));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_rpc_response_is_refused() {
+        let (url, _) = spawn_json_rpc_fixture(|_| rpc_ok(serde_json::json!("f".repeat(MAX_RPC_RESPONSE_BYTES))));
+        let Err(err) = rpc(&url, "eth_call", serde_json::json!([])).await else {
+            panic!("an over-limit response must be refused");
+        };
+        assert!(format!("{err:#}").contains("byte limit"), "{err:#}");
+        assert!(matches!(rpc_call(&url, "eth_sendRawTransaction", serde_json::json!([])).await, RpcOutcome::Unreachable(_)));
     }
 
     #[test]

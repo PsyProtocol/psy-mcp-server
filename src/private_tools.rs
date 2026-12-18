@@ -5,6 +5,9 @@ use crate::wallet_network;
 /// the reply. A claim can take much longer than an ordinary read.
 const FAUCET_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Largest faucet reply accepted; a real one is a few hundred bytes.
+const MAX_FAUCET_RESPONSE_BYTES: usize = 1024 * 1024;
+
 /// POST one JSON-RPC request to the faucet and return its JSON reply.
 ///
 /// The URL can be chosen by the agent and only that URL's host passed the
@@ -24,13 +27,9 @@ async fn post_faucet(url: &str, body: &serde_json::Value, timeout: Duration) -> 
             resp.status().as_u16()
         ));
     }
-    resp.json().await.map_err(|e| {
-        if e.is_timeout() {
-            format!("faucet at {url} did not finish its reply within {}s", timeout.as_secs_f32())
-        } else {
-            format!("faucet returned a non-JSON response: {e:#}")
-        }
-    })
+    crate::services_http::read_json_capped(resp, MAX_FAUCET_RESPONSE_BYTES)
+        .await
+        .map_err(|e| format!("faucet at {url} sent no usable reply: {e:#}"))
 }
 
 #[tool_router(router = private_tools_router, vis = "pub(crate)")]
@@ -368,6 +367,15 @@ mod tests {
             .expect_err("a redirect must be refused");
         assert!(err.contains("307") && err.contains("redirect"), "{err}");
         assert_eq!(internal_calls.load(Ordering::SeqCst), 0, "the redirect target must not be contacted");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_faucet_reply_is_refused() {
+        let (url, _) = spawn_json_rpc_fixture(|_| rpc_ok(json!("f".repeat(MAX_FAUCET_RESPONSE_BYTES))));
+        let Err(err) = post_faucet(&url, &faucet_request(), Duration::from_secs(5)).await else {
+            panic!("an over-limit reply must be refused");
+        };
+        assert!(err.contains("byte limit"), "{err}");
     }
 
     #[tokio::test]
