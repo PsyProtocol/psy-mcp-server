@@ -1150,6 +1150,10 @@ struct X402FetchArgs {
     /// Show what would be paid without paying.
     #[serde(default)]
     dry_run: bool,
+    /// The `xPayment` receipt from an earlier call that paid but was not
+    /// served. When given, the request is sent with it and nothing is paid.
+    #[serde(default)]
+    x_payment: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]

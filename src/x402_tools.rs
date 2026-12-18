@@ -43,6 +43,25 @@ impl PsyWalletServer {
             Err(e) => return err_json(format!("http client: {e}"), json!({ "gate": "fetch" })),
         };
 
+        // A receipt from an earlier paid call: present it and never pay again.
+        if let Some(receipt) = a.x_payment.as_deref() {
+            if let Err(e) = crate::x402::PaymentPayload::from_header(receipt) {
+                return err_json(format!("x_payment is not a payment receipt: {e:#}"), json!({ "gate": "args", "paid": false }));
+            }
+            return match client.get(url.clone()).header("X-PAYMENT", receipt).send().await {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    let settled = r.headers().get("x-payment-response").and_then(|v| v.to_str().ok()).map(String::from);
+                    let body = r.text().await.unwrap_or_default();
+                    receipt_retry_response(status, &body, settled, receipt)
+                }
+                Err(e) => err_json(
+                    format!("could not reach {}: {e}. No new payment was made; the receipt is still usable.", a.url),
+                    json!({ "gate": "fetch", "paid": false, "xPayment": receipt }),
+                ),
+            };
+        }
+
         let first = match client.get(url.clone()).send().await {
             Ok(r) => r,
             Err(e) => return err_json(format!("could not reach {}: {e}", a.url), json!({ "gate": "fetch" })),
@@ -177,7 +196,7 @@ impl PsyWalletServer {
                     json!({ "amount": amount, "toUserId": recipient, "token": token, "txHash": tx_hash }))
             }
             Err(e) => err_json(
-                format!("paid {amount} (tx {tx_hash}) but the retry failed: {e}. Retry with the X-PAYMENT header below — do not pay again."),
+                format!("paid {amount} (tx {tx_hash}) but the retry failed: {e}. Call x402_fetch again with x_payment set to the xPayment value below — do not pay again."),
                 json!({ "gate": "retry", "paid": true, "txHash": tx_hash, "xPayment": header }),
             ),
         }
@@ -377,8 +396,26 @@ fn paid_response(
     paid["gate"] = json!("served");
     paid["xPayment"] = json!(x_payment);
     err_json(
-        format!("paid, but the seller answered HTTP {status}. Retry the request with the X-PAYMENT header below; do not pay again."),
+        format!("paid, but the seller answered HTTP {status}. Call x402_fetch again with x_payment set to the xPayment value below; do not pay again."),
         paid,
+    )
+}
+
+/// The tool result for a request that presented an earlier receipt. Nothing
+/// is paid on this path, whatever the seller answers.
+fn receipt_retry_response(status: u16, body: &str, payment_response: Option<String>, x_payment: &str) -> Result<CallToolResult, McpError> {
+    let mut result = json!({
+        "paid": false, "receiptReused": true, "httpStatus": status,
+        "paymentResponse": payment_response, "body": truncate(body),
+    });
+    if (200..300).contains(&status) {
+        return ok_json(result);
+    }
+    result["gate"] = json!("served");
+    result["xPayment"] = json!(x_payment);
+    err_json(
+        format!("the seller answered HTTP {status} to the receipt. No new payment was made; retry later with the same receipt."),
+        result,
     )
 }
 
@@ -405,6 +442,29 @@ mod paid_response_tests {
         assert_eq!(body["body"], "content");
         assert_eq!(body["paymentResponse"], "settled");
         assert_eq!(body["txHash"], "aa");
+    }
+
+    #[test]
+    fn a_receipt_can_be_presented_again() {
+        let args: X402FetchArgs =
+            serde_json::from_value(json!({ "session": "s", "url": "https://seller.example/r", "x_payment": "HEADER" })).unwrap();
+        assert_eq!(args.x_payment.as_deref(), Some("HEADER"));
+    }
+
+    #[test]
+    fn a_retry_with_a_receipt_pays_nothing_and_reports_what_the_seller_said() {
+        let (is_error, body) = out(receipt_retry_response(200, "content", Some("settled".into()), "HEADER"));
+        assert!(!is_error);
+        assert_eq!(body["paid"], false);
+        assert_eq!(body["receiptReused"], true);
+        assert_eq!(body["body"], "content");
+
+        let (is_error, body) = out(receipt_retry_response(402, "pay", None, "HEADER"));
+        assert!(is_error, "a seller that still wants payment did not serve the resource");
+        assert_eq!(body["gate"], "served");
+        assert_eq!(body["paid"], false);
+        assert_eq!(body["xPayment"], "HEADER");
+        assert!(body["error"].as_str().unwrap().contains("No new payment was made"), "{body}");
     }
 
     /// The money has moved. A seller that then answers 500, or 402 again
