@@ -362,10 +362,29 @@ test("wallet policies persist across clients and sessions require host approval"
     const paid = await one("execute_x402_fetch",{confirmation_token:retryQuote.confirmation_token});
     assert.equal(paid.body,"unlocked");
     assert.equal(JSON.parse(Buffer.from(paid.xPayment,"base64")).payload.amount,9);
-    const verify = {x_payment:JSON.stringify({x402Version:1,scheme:"exact",network:"localhost",
-      payload:{txHash:"row-hash",payerUserId:7,recipientUserId:42,amount:9,contractId:0}}),expectedAmount:9,settlement_wait_seconds:0};
-    assert.equal((await one("x402_verify",verify)).valid,true);
-    assert.equal((await two("x402_verify",verify)).gate,"replay");
+    const receipt402 = contractId => JSON.stringify({x402Version:1,scheme:"exact",network:"localhost",
+      payload:{txHash:"row-hash",payerUserId:7,recipientUserId:42,amount:9,contractId}});
+    const verify = {x_payment:receipt402(0),expectedAmount:9,expectedAsset:"PSY",settlement_wait_seconds:0};
+    // A PSY payment must not settle a USDT price, whichever contract the presenter's header names.
+    assert.equal((await one("x402_verify",{...verify,expectedAsset:"USDT"})).gate,"asset");
+    assert.equal((await one("x402_verify",{...verify,expectedAsset:4})).gate,"asset");
+    assert.equal((await one("x402_verify",{...verify,expectedAsset:"usdt_p",x_payment:receipt402(4)})).gate,"unsettled");
+    assert.equal((await one("x402_verify",{...verify,expectedAsset:"DOGE"})).gate,"asset");
+    assert.equal((await one("x402_verify",{...verify,expectedAmount:10})).gate,"amount");
+    const invalid = async args => {
+      const r = await clients[0].callTool({name:"x402_verify",arguments:args});
+      assert.equal(r.isError,true,JSON.stringify(args));
+      assert.match(r.content[0].text,/validation/i);
+    };
+    const { expectedAmount, expectedAsset, ...bare } = verify;
+    await invalid({...bare,expectedAsset});
+    await invalid({...bare,expectedAmount});
+    await invalid({...verify,expectedAmount:0});
+    await invalid({...verify,expected_amount:9});
+    const verified = await one("x402_verify",verify);
+    assert.equal(verified.valid,true,JSON.stringify(verified));
+    assert.equal(verified.contractId,0);
+    assert.equal((await two("x402_verify",{...verify,expectedAsset:0})).gate,"replay");
     await one("authorize_auto_session",{...auth,operations:["x402_fetch"]});
     assert.equal((await one("auto_x402_fetch",{url:fetchArgs.url,maxAmount:9})).paid,true);
     assert.equal((await one("auto_session_status",{})).spent,9);

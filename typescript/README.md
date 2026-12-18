@@ -239,9 +239,15 @@ A successful submission returns the coordinator's contract UUID.
   `prepare_x402_fetch`. A free resource returns immediately. A 402 produces a
   quote bound to the URL, seller, network, token and price. Confirm the ticket
   with `execute_x402_fetch`. A paid response includes the receipt for retry.
-  Sellers use `x402_verify` with `x_payment` and `expectedAmount`. Verification
-  checks recent indexed transfers to the active wallet and consumes the
-  matched transaction in the Rust-compatible keystore receipt journal.
+  Sellers use `x402_verify` with `x_payment`, `expectedAmount` (the price in
+  token base units, above zero) and `expectedAsset` (`PSY`, `USDT`, `USDT_P` or
+  a token contract ID). All three are required and unknown arguments are
+  refused. The receipt and the indexed transfer must both be in the expected
+  asset and cover the price. Verification checks recent indexed transfers to
+  the active wallet, consumes the matched transaction in the Rust-compatible
+  keystore receipt journal and returns its `contractId`. It does not prove who
+  presented the receipt: any party that knows a recent matching transfer can
+  present it once.
 
 ## Bridge
 
