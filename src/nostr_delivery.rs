@@ -499,6 +499,59 @@ mod tests {
     use super::*;
     use nostr::Event;
 
+    /// What `private_transfer` publishes must be what the inbox drain can claim.
+    #[test]
+    fn own_private_transfer_events_open_into_one_claimable_note() {
+        let recipient = Keys::generate();
+        let words = |first: u64| [first, first + 1, first + 2, first + 3];
+        let strings = |limbs: [u64; 4]| limbs.map(|limb| limb.to_string());
+        let envelope = serde_json::json!({
+            "nullifier": strings(words(5)), "note_commitment": strings(words(0x11)), "owner": strings(words(1)),
+            "amount": "4000000000", "user_tree_root": strings(words(20)),
+            "checkpoint_id": "100", "note_root_slot": "3", "note_proof_bincode_b64": "cHJvb2Y=",
+        })
+        .to_string();
+        let events = build_private_transfer_events(
+            &recipient.public_key().to_hex(), 4_000_000_000, 0, "tx-hash",
+            &words(0x11), &envelope, &words(9), &words(13), &words(1), &words(5),
+        )
+        .unwrap();
+
+        let opened: Vec<Option<String>> =
+            events.iter().map(|event| open_claimable_note(recipient.secret_key(), event).unwrap()).collect();
+        assert!(opened[0].is_some(), "the proof event carries the note");
+        assert!(opened[1].is_none(), "the secrets event is a companion, not a second note");
+
+        let payloads = reassemble_payloads(opened.into_iter().flatten().collect());
+        assert_eq!(payloads.len(), 1);
+        let note = crate::wallet::IncomingPrivateNote::parse(&payloads[0]).unwrap();
+        assert_eq!(note.nullifier, words(5));
+        assert_eq!(note.amount, 4_000_000_000);
+    }
+
+    /// A tool caller may paste the proof event's content instead of the inner envelope.
+    #[test]
+    fn a_proof_event_body_parses_as_a_note() {
+        let strings = |first: u64| [first, first + 1, first + 2, first + 3].map(|limb| limb.to_string());
+        let envelope = serde_json::json!({
+            "nullifier": strings(5), "note_commitment": strings(0x11), "owner": strings(1),
+            "amount": "7", "user_tree_root": strings(20),
+            "checkpoint_id": "100", "note_root_slot": "3", "note_proof_bincode_b64": "cHJvb2Y=",
+        })
+        .to_string();
+        let body = serde_json::json!({ "type": TRANSFER_PROOF_TAG, "note_proof_raw": envelope }).to_string();
+        assert_eq!(crate::wallet::IncomingPrivateNote::parse(&body).unwrap().amount, 7);
+    }
+
+    /// Notes in the older gift-wrapped form still open through the same entry point.
+    #[test]
+    fn gift_wrapped_notes_still_open() {
+        let recipient = Keys::generate();
+        let payload = r#"{"type":"psy_private_payment","amount":"1000","shieldAddress":"a:b:c:d"}"#;
+        let events = build_note_events(&recipient.public_key().to_hex(), payload, &[1, 2, 3, 4], &[5, 6, 7, 8]).unwrap();
+        assert_eq!(open_claimable_note(recipient.secret_key(), &events[0]).unwrap().as_deref(), Some(payload));
+    }
+
     #[test]
     fn private_transfer_pair_matches_wallet_contract_and_carries_secrets() {
         let recipient = Keys::generate();
@@ -754,6 +807,42 @@ pub fn open_note(secret: &nostr::SecretKey, wrapped: &str) -> Result<String> {
             .context("could not open the seal"),
         Err(_) => Ok(seal_json),
     }
+}
+
+/// Open one inbox entry into the note payload it carries, if it carries one.
+///
+/// The current wallet format publishes a private transfer as two events: a
+/// proof event whose content is plain JSON holding the note envelope in
+/// `note_proof_raw`, and an encrypted secrets event. Only the proof event is a
+/// claimable note. The secrets event and the deposit pair travel through the
+/// same inbox and yield `None`. Anything else is the gift-wrapped or plaintext
+/// form and goes through `open_note`.
+pub fn open_claimable_note(secret: &nostr::SecretKey, wrapped: &str) -> Result<Option<String>> {
+    if let Ok(event) = nostr::Event::from_json(wrapped.trim()) {
+        let label = event.tags.iter().find_map(|tag| match tag.as_slice() {
+            [name, value, ..] if name == "t" => Some(value.as_str()),
+            _ => None,
+        });
+        match label {
+            // Gift-wrapped notes carry the same tag with encrypted content, so
+            // the content decides: only a JSON object is the plain proof form.
+            Some(TRANSFER_PROOF_TAG) => {
+                if let Ok(content @ serde_json::Value::Object(_)) = serde_json::from_str(&event.content) {
+                    let envelope = match content.get("note_proof_raw") {
+                        Some(serde_json::Value::String(raw)) => raw.clone(),
+                        _ => content
+                            .get("note_proof")
+                            .map(|proof| proof.to_string())
+                            .ok_or_else(|| anyhow!("proof event carries no note proof"))?,
+                    };
+                    return Ok(Some(envelope));
+                }
+            }
+            Some(TRANSFER_SECRETS_TAG | "psy_deposit_proof" | "psy_deposit_secrets") => return Ok(None),
+            _ => {}
+        }
+    }
+    open_note(secret, wrapped).map(Some)
 }
 
 /// One note as psy-services returns it.

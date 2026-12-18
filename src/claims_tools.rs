@@ -1041,8 +1041,9 @@ impl PsyWalletServer {
         let (mut claimed, mut total, mut failures) = (0u64, 0u64, Vec::new());
         let mut decrypted = Vec::new();
         for item in &notes {
-            match crate::nostr_delivery::open_note(&secret, &item.wrapped_note) {
-                Ok(p) => decrypted.push(p),
+            match crate::nostr_delivery::open_claimable_note(&secret, &item.wrapped_note) {
+                Ok(Some(p)) => decrypted.push(p),
+                Ok(None) => {} // a companion event, not a note
                 Err(e) => failures.push(json!({ "eventId": item.event_id, "error": format!("{e:#}") })),
             }
         }
@@ -1439,8 +1440,9 @@ impl PsyWalletServer {
             };
             let mut decrypted = Vec::new();
             for item in &notes {
-                match crate::nostr_delivery::open_note(&secret, &item.wrapped_note) {
-                    Ok(p) => decrypted.push(p),
+                match crate::nostr_delivery::open_claimable_note(&secret, &item.wrapped_note) {
+                    Ok(Some(p)) => decrypted.push(p),
+                    Ok(None) => {} // a companion event, not a note
                     Err(e) => private_failures.push(json!({ "eventId": item.event_id, "error": format!("{e:#}") })),
                 }
             }

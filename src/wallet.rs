@@ -2201,12 +2201,13 @@ fn parse_canonical_amount(v: &serde_json::Value) -> Result<u64> {
 
 impl IncomingPrivateNote {
     /// Parse the `note_proof` envelope every Psy wallet emits and drains.
-    /// Accepts either the envelope itself or a whole `psy_private_payment`
-    /// packet (whose `noteProofRaw` holds the envelope as a nested string).
+    /// Accepts the envelope itself, a whole `psy_private_payment` packet
+    /// (`noteProofRaw` holds the envelope as a nested string) or the body of a
+    /// `psy_private_transfer_proof` event (`note_proof_raw`).
     pub fn parse(raw: &str) -> Result<Self> {
         let value: serde_json::Value = serde_json::from_str(raw.trim()).context("note is not valid JSON")?;
-        let env: serde_json::Value = match value.get("noteProofRaw") {
-            Some(serde_json::Value::String(inner)) => serde_json::from_str(inner).context("noteProofRaw is not valid JSON")?,
+        let env: serde_json::Value = match value.get("noteProofRaw").or_else(|| value.get("note_proof_raw")) {
+            Some(serde_json::Value::String(inner)) => serde_json::from_str(inner).context("the nested note proof is not valid JSON")?,
             Some(other) => other.clone(),
             None => value,
         };
