@@ -1164,15 +1164,15 @@ struct X402VerifyArgs {
     psy_network: Option<String>,
     /// The X-PAYMENT header value the caller sent.
     x_payment: String,
-    /// Asset the resource is priced in: PSY (default) or USDT. A payment in
-    /// any other asset is refused.
-    #[serde(default = "default_psy")]
-    token: String,
+    /// Asset the resource is priced in: PSY, USDT, or a token contract id.
+    /// Required. A payment in any other asset is refused.
+    #[serde(rename = "expectedAsset")]
+    expected_asset: String,
     /// How long to wait for the payment to appear in the indexer before
     /// refusing (default 90 s, max 600). Settlement precedes indexing.
     #[serde(default)]
     settlement_wait_seconds: Option<u64>,
-    /// Price of the resource in base units of `token`; the payment must
+    /// Price of the resource in base units of `expectedAsset`; the payment must
     /// cover it. Required: a verifier that is not told the price cannot tell
     /// a payment from a token gesture.
     #[serde(rename = "expectedAmount")]
@@ -1412,6 +1412,12 @@ pub fn check_payment_age(paid_at: Option<u64>, latest: Option<u64>, max_age: u64
         return Err(format!("settled {age} checkpoints ago (limit {max_age})"));
     }
     Ok(())
+}
+
+/// The token contract a seller prices in: a known symbol, or the contract id
+/// itself for a token this server has no symbol for.
+pub fn expected_asset_contract(asset: &str) -> Option<u64> {
+    contract_for(asset).or_else(|| asset.trim().parse().ok())
 }
 
 /// What a seller can refuse from the header alone, before asking the chain:
@@ -2475,10 +2481,23 @@ mod x402_verify_gate_tests {
     }
 
     #[test]
-    fn the_seller_must_state_a_price() {
-        assert!(validate_arguments::<X402VerifyArgs>(json!({"x_payment": "x", "expectedAmount": 5})).is_ok());
-        let missing = validate_arguments::<X402VerifyArgs>(json!({"x_payment": "x"})).unwrap_err().to_string();
+    fn the_seller_must_state_a_price_and_its_asset() {
+        assert!(validate_arguments::<X402VerifyArgs>(json!({"x_payment": "x", "expectedAmount": 5, "expectedAsset": "PSY"})).is_ok());
+        let missing = validate_arguments::<X402VerifyArgs>(json!({"x_payment": "x", "expectedAsset": "PSY"})).unwrap_err().to_string();
         assert!(missing.contains("expectedAmount"), "{missing}");
+        let missing = validate_arguments::<X402VerifyArgs>(json!({"x_payment": "x", "expectedAmount": 5})).unwrap_err().to_string();
+        assert!(missing.contains("expectedAsset"), "{missing}");
+    }
+
+    #[test]
+    fn the_priced_asset_is_a_known_symbol_or_a_contract_id() {
+        use super::{expected_asset_contract, CONTRACT_PSY, CONTRACT_USDT};
+        assert_eq!(expected_asset_contract("PSY"), Some(CONTRACT_PSY));
+        assert_eq!(expected_asset_contract("usdt"), Some(CONTRACT_USDT));
+        assert_eq!(expected_asset_contract("USDT_P"), Some(CONTRACT_USDT));
+        assert_eq!(expected_asset_contract("17"), Some(17));
+        assert_eq!(expected_asset_contract("DOGE"), None);
+        assert_eq!(expected_asset_contract(""), None);
     }
 
     #[test]
@@ -2486,7 +2505,7 @@ mod x402_verify_gate_tests {
         // `expected_amount` used to be dropped silently, which left the price
         // unchecked and accepted any amount.
         for wrong in ["expected_amount", "expectedAmountNano", "price"] {
-            let args = json!({"x_payment": "x", "expectedAmount": 5, wrong: 5});
+            let args = json!({"x_payment": "x", "expectedAmount": 5, "expectedAsset": "PSY", wrong: 5});
             assert!(validate_arguments::<X402VerifyArgs>(args).is_err(), "{wrong} must be refused");
         }
     }

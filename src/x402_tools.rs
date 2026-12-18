@@ -203,7 +203,7 @@ impl PsyWalletServer {
     }
 
     #[tool(
-        description = "Verify an X-PAYMENT header someone sent you, for an agent that SELLS access. Checks the claimed payment against the chain via psy-services — that it exists, went to you, is in the asset you price in (`token`, default PSY) and covers the price (`expectedAmount`, required) — so a resource server can settle without running a prover."
+        description = "Verify an X-PAYMENT header someone sent you, for an agent that SELLS access. Checks the claimed payment against the chain via psy-services — that it exists, went to you, is in the asset you price in (`expectedAsset`, required) and covers the price (`expectedAmount`, required) — so a resource server can settle without running a prover."
     )]
     async fn x402_verify(&self, Parameters(a): Parameters<X402VerifyArgs>) -> Result<CallToolResult, McpError> {
         let state = &self.state;
@@ -226,8 +226,11 @@ impl PsyWalletServer {
                 )
             }
         };
-        let Some(contract) = contract_for(&a.token) else {
-            return err_json(format!("unknown token `{}` (use PSY or USDT)", a.token), json!({ "gate": "args", "valid": false }));
+        let Some(contract) = expected_asset_contract(&a.expected_asset) else {
+            return err_json(
+                format!("unknown expectedAsset `{}` (use PSY, USDT or a token contract id)", a.expected_asset),
+                json!({ "gate": "args", "valid": false }),
+            );
         };
         let price = a.expected_amount_nano;
         if let Err((gate, reason)) = check_payment_claim(proof, me, price, contract) {
@@ -361,7 +364,7 @@ impl PsyWalletServer {
                     "txHash": proof.tx_hash, "payerUserId": proof.payer_user_id,
                     "recipientUserId": proof.recipient_user_id,
                     "amount": onchain_amount, "checkpointId": it.get("checkpoint_id"),
-                    "token": a.token.to_ascii_uppercase(), "contractId": contract,
+                    "contractId": contract,
                     "resource": proof.resource,
                 }))
             }
