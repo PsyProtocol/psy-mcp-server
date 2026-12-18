@@ -1150,20 +1150,26 @@ struct X402FetchArgs {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct X402VerifyArgs {
     /// Psy config network whose receiving wallet is verified.
     #[serde(default)]
     psy_network: Option<String>,
     /// The X-PAYMENT header value the caller sent.
     x_payment: String,
+    /// Asset the resource is priced in: PSY (default) or USDT. A payment in
+    /// any other asset is refused.
+    #[serde(default = "default_psy")]
+    token: String,
     /// How long to wait for the payment to appear in the indexer before
     /// refusing (default 90 s, max 600). Settlement precedes indexing.
     #[serde(default)]
     settlement_wait_seconds: Option<u64>,
-    /// Price of the resource; the payment must cover it.
-    #[serde(default)]
+    /// Price of the resource in base units of `token`; the payment must
+    /// cover it. Required: a verifier that is not told the price cannot tell
+    /// a payment from a token gesture.
     #[serde(rename = "expectedAmount")]
-    expected_amount_nano: Option<u64>,
+    expected_amount_nano: u64,
     #[serde(default)]
     services_url: Option<String>,
     /// How old (in checkpoints) a settled payment may be and still count
@@ -1395,6 +1401,36 @@ pub fn check_payment_age(paid_at: Option<u64>, latest: Option<u64>, max_age: u64
         return Err(format!("settled {age} checkpoints ago (limit {max_age})"));
     }
     Ok(())
+}
+
+/// What a seller can refuse from the header alone, before asking the chain:
+/// a payment to someone else, in another asset, or below the price. The error
+/// is the gate name and the reason.
+pub fn check_payment_claim(proof: &x402::PsyPaymentProof, me: u64, price: u64, contract: u64) -> Result<(), (&'static str, String)> {
+    if proof.recipient_user_id != me {
+        return Err(("recipient", format!(
+            "this payment was made to Psy-{:08}, not to this wallet (Psy-{me:08})", proof.recipient_user_id)));
+    }
+    if proof.contract_id != contract {
+        return Err(("asset", format!(
+            "paid in token contract {} but the resource is priced in token contract {contract}", proof.contract_id)));
+    }
+    if proof.amount_nano < price {
+        return Err(("amount", format!("paid {} but the resource costs {price}", proof.amount_nano)));
+    }
+    Ok(())
+}
+
+/// Whether a settled activity row is the claimed payment: same payer, same
+/// recipient, the priced asset, and at least the claimed amount. A row that
+/// lacks any of these fields does not pay.
+pub fn settled_row_pays(row: &serde_json::Value, proof: &x402::PsyPaymentProof, contract: u64) -> bool {
+    let number = |key: &str| row.get(key).and_then(|value| value.as_u64());
+    let amount = row.get("amount").and_then(|value| value.as_str()).and_then(|text| text.parse::<u64>().ok());
+    number("sender_user_id") == Some(proof.payer_user_id)
+        && number("recipient_user_id") == Some(proof.recipient_user_id)
+        && number("contract_id") == Some(contract)
+        && amount.is_some_and(|paid| paid >= proof.amount_nano)
 }
 
 /// The identity under which a settled payment is marked used, or an error when
@@ -2412,7 +2448,72 @@ mod url_guard_tests {
 
 #[cfg(test)]
 mod x402_verify_gate_tests {
-    use super::{check_payment_age, payment_consume_key};
+    use super::{check_payment_age, check_payment_claim, payment_consume_key, settled_row_pays, validate_arguments, X402VerifyArgs};
+    use crate::x402::PsyPaymentProof;
+    use serde_json::json;
+
+    fn claim(amount: u64, contract: u64) -> PsyPaymentProof {
+        PsyPaymentProof { tx_hash: "aa".into(), payer_user_id: 7, recipient_user_id: 9, amount_nano: amount, contract_id: contract, resource: None }
+    }
+
+    fn row(contract: u64, amount: &str) -> serde_json::Value {
+        json!({"kind": "public_transfer", "sender_user_id": 7, "recipient_user_id": 9, "contract_id": contract,
+            "amount": amount, "checkpoint_id": 100, "tx_hash": "bb"})
+    }
+
+    #[test]
+    fn the_seller_must_state_a_price() {
+        assert!(validate_arguments::<X402VerifyArgs>(json!({"x_payment": "x", "expectedAmount": 5})).is_ok());
+        let missing = validate_arguments::<X402VerifyArgs>(json!({"x_payment": "x"})).unwrap_err().to_string();
+        assert!(missing.contains("expectedAmount"), "{missing}");
+    }
+
+    #[test]
+    fn a_misspelled_price_is_refused_not_ignored() {
+        // `expected_amount` used to be dropped silently, which left the price
+        // unchecked and accepted any amount.
+        for wrong in ["expected_amount", "expectedAmountNano", "price"] {
+            let args = json!({"x_payment": "x", "expectedAmount": 5, wrong: 5});
+            assert!(validate_arguments::<X402VerifyArgs>(args).is_err(), "{wrong} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_claim_in_another_asset_is_refused() {
+        let (gate, reason) = check_payment_claim(&claim(1_000_000_000, 1), 9, 1_000_000_000, 0).unwrap_err();
+        assert_eq!(gate, "asset");
+        assert!(reason.contains("contract 1") && reason.contains("contract 0"), "{reason}");
+        assert!(check_payment_claim(&claim(1_000_000_000, 0), 9, 1_000_000_000, 0).is_ok());
+    }
+
+    #[test]
+    fn a_claim_to_another_wallet_or_below_the_price_is_refused() {
+        assert_eq!(check_payment_claim(&claim(5, 0), 8, 5, 0).unwrap_err().0, "recipient");
+        assert_eq!(check_payment_claim(&claim(4, 0), 9, 5, 0).unwrap_err().0, "amount");
+    }
+
+    #[test]
+    fn a_settled_row_in_another_asset_does_not_pay() {
+        // 1,000,000 base units of a 6-decimal token is not 1,000,000 Nano PSY.
+        assert!(settled_row_pays(&row(0, "1000000"), &claim(1_000_000, 0), 0));
+        assert!(!settled_row_pays(&row(1, "1000000"), &claim(1_000_000, 0), 0));
+    }
+
+    #[test]
+    fn a_settled_row_must_carry_every_matched_field() {
+        let paid = claim(10, 0);
+        assert!(settled_row_pays(&row(0, "10"), &paid, 0));
+        assert!(settled_row_pays(&row(0, "11"), &paid, 0), "overpaying still pays");
+        assert!(!settled_row_pays(&row(0, "9"), &paid, 0));
+        for missing in ["contract_id", "amount", "sender_user_id", "recipient_user_id"] {
+            let mut incomplete = row(0, "10");
+            incomplete.as_object_mut().unwrap().remove(missing);
+            assert!(!settled_row_pays(&incomplete, &paid, 0), "a row without {missing} must not pay");
+        }
+        let mut other_payer = row(0, "10");
+        other_payer["sender_user_id"] = json!(8);
+        assert!(!settled_row_pays(&other_payer, &paid, 0));
+    }
 
     // Both of these gates were written as `if let ... { check }` with NO else,
     // so the check was SKIPPED whenever its input was missing — the classic

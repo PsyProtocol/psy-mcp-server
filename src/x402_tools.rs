@@ -188,7 +188,7 @@ impl PsyWalletServer {
     }
 
     #[tool(
-        description = "Verify an X-PAYMENT header someone sent you, for an agent that SELLS access. Checks the claimed payment against the chain via psy-services — that it exists, went to you, and covers the price — so a resource server can settle without running a prover."
+        description = "Verify an X-PAYMENT header someone sent you, for an agent that SELLS access. Checks the claimed payment against the chain via psy-services — that it exists, went to you, is in the asset you price in (`token`, default PSY) and covers the price (`expectedAmount`, required) — so a resource server can settle without running a prover."
     )]
     async fn x402_verify(&self, Parameters(a): Parameters<X402VerifyArgs>) -> Result<CallToolResult, McpError> {
         let state = &self.state;
@@ -211,22 +211,13 @@ impl PsyWalletServer {
                 )
             }
         };
-        if proof.recipient_user_id != me {
-            return err_json(
-                format!(
-                    "this payment was made to Psy-{:08}, not to this wallet (Psy-{:08})",
-                    proof.recipient_user_id, me
-                ),
-                json!({ "gate": "recipient", "valid": false }),
-            );
-        }
-        if let Some(price) = a.expected_amount_nano {
-            if proof.amount_nano < price {
-                return err_json(
-                    format!("paid {} but the resource costs {price}", proof.amount_nano),
-                    json!({ "gate": "amount", "valid": false, "paid": proof.amount_nano, "required": price }),
-                );
-            }
+        let Some(contract) = contract_for(&a.token) else {
+            return err_json(format!("unknown token `{}` (use PSY or USDT)", a.token), json!({ "gate": "args", "valid": false }));
+        };
+        let price = a.expected_amount_nano;
+        if let Err((gate, reason)) = check_payment_claim(proof, me, price, contract) {
+            return err_json(reason, json!({ "gate": gate, "valid": false, "paid": proof.amount_nano, "required": price,
+                "paidContractId": proof.contract_id, "requiredContractId": contract }));
         }
 
         // The claim is only worth what the chain says: look the payer's activity
@@ -275,14 +266,7 @@ impl PsyWalletServer {
             let field_match = items
                 .iter()
                 .find(|it| {
-                    it.get("recipient_user_id").and_then(|r| r.as_u64()) == Some(proof.recipient_user_id)
-                        && it.get("sender_user_id").and_then(|r| r.as_u64()) == Some(proof.payer_user_id)
-                        && it
-                            .get("amount")
-                            .and_then(|a2| a2.as_str())
-                            .and_then(|s2| s2.parse::<u64>().ok())
-                            .map(|v| v >= proof.amount_nano)
-                            .unwrap_or(false)
+                    settled_row_pays(it, proof, contract)
                         && check_payment_age(it.get("checkpoint_id").and_then(|c| c.as_u64()), latest, max_age).is_ok()
                 })
                 .cloned();
@@ -295,11 +279,10 @@ impl PsyWalletServer {
         match matched.as_ref() {
             Some(it) => {
                 let onchain_amount = it.get("amount").and_then(|a2| a2.as_str()).and_then(|s| s.parse::<u64>().ok());
-                let onchain_recipient = it.get("recipient_user_id").and_then(|r| r.as_u64());
                 // Trust the chain over the header: a payload can claim anything.
-                if onchain_recipient != Some(proof.recipient_user_id) || onchain_amount.map(|v| v < proof.amount_nano).unwrap_or(true) {
+                if !settled_row_pays(it, proof, contract) {
                     return err_json(
-                        "the transaction exists but does not match the claimed recipient/amount".to_string(),
+                        "the transaction exists but does not match the claimed payer, recipient, asset or amount".to_string(),
                         json!({ "gate": "mismatch", "valid": false, "onchain": it }),
                     );
                 }
@@ -363,6 +346,7 @@ impl PsyWalletServer {
                     "txHash": proof.tx_hash, "payerUserId": proof.payer_user_id,
                     "recipientUserId": proof.recipient_user_id,
                     "amount": onchain_amount, "checkpointId": it.get("checkpoint_id"),
+                    "token": a.token.to_ascii_uppercase(), "contractId": contract,
                     "resource": proof.resource,
                 }))
             }
