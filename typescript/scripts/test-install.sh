@@ -43,6 +43,19 @@ for name in [".claude.json",desktop+"/Claude/claude_desktop_config.json",".curso
     assert servers["psy-ts"]["command"] == str(launcher)
     if name==".claude.json": assert servers["psy"]["command"] == "existing"
 PY
+# A checkout installed without the native addon is repaired in place. Without a
+# compiler the installer stops with one line that names what is missing.
+rm -rf typescript/node_modules/fs-ext/build
+bare="$work/bare-path"
+mkdir "$bare"
+for tool in bash sh env node npm python3 dirname mktemp grep rm; do ln -s "$(command -v "$tool")" "$bare/$tool"; done
+if (unset CXX; TMPDIR="$work" PATH="$bare" PSY_INSTALL_TARGET=cursor ./install.sh >/dev/null 2>"$work/build-error"); then
+  echo "install.sh succeeded without a compiler" >&2
+  exit 1
+fi
+test "$(wc -l < "$work/build-error")" -eq 1
+grep -q '^error: fs-ext native addon was not built\. Missing: make, a C++ compiler' "$work/build-error"
+PSY_INSTALL_TARGET=cursor ./install.sh >/dev/null
 if command -v codex >/dev/null; then
   codex mcp get psy-ts
   codex mcp remove psy-ts

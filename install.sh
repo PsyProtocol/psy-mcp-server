@@ -43,8 +43,40 @@ LAUNCHER="$(absolute "$INSTALL_DIR")/psy-mcp-ts"
 CLIENT_CONFIG=$(absolute "$CLIENT_CONFIG")
 echo "(1) Building Psy MCP TypeScript for $NETWORK"
 cd "$ROOT/typescript"
+tmp="" devdir=""
+cleanup() {
+  [[ -z "$tmp" ]] || rm -f "$tmp"
+  [[ -z "$devdir" ]] || rm -rf "$devdir"
+}
+trap cleanup EXIT
 if [[ ! -x node_modules/.bin/tsc ]] || ! npm ls --depth=0 >/dev/null 2>&1; then
-  npm ci --include=dev --no-audit --no-fund </dev/null
+  npm ci --include=dev --ignore-scripts --no-audit --no-fund </dev/null
+fi
+# fs-ext is the only dependency with an install script. Build it here on every
+# npm version: npm 12 needs the allowScripts approval in package.json to do so.
+fs_ext_loads() { "$NODE" -e 'require("fs-ext")' >/dev/null 2>&1; }
+if ! fs_ext_loads; then
+  # node-gyp passes its header cache to the compiler unquoted.
+  if [[ -z "${npm_package_config_node_gyp_devdir:-}" && "${XDG_CACHE_HOME:-$HOME}" =~ [[:space:]] ]]; then
+    devdir=$(mktemp -d /tmp/psy-node-gyp.XXXXXX)
+    export npm_package_config_node_gyp_devdir="$devdir"
+  fi
+  log=$(mktemp "${TMPDIR:-/tmp}/psy-fs-ext-build.XXXXXX")
+  npm rebuild fs-ext </dev/null >"$log" 2>&1 || true
+  if ! fs_ext_loads; then
+    missing=()
+    command -v make >/dev/null || missing+=("make")
+    command -v "${CXX:-c++}" >/dev/null || command -v g++ >/dev/null || command -v clang++ >/dev/null ||
+      missing+=("a C++ compiler (g++ or clang++)")
+    grep -qi 'find python' "$log" && missing+=("a Python version node-gyp accepts")
+    grep -qiE 'node-gyp(: command|:)? not found|cannot find module.*node-gyp' "$log" && missing+=("node-gyp")
+    if ((${#missing[@]})); then
+      list=$(printf ', %s' "${missing[@]}")
+      die "fs-ext native addon was not built. Missing: ${list:2}. Build log: $log"
+    fi
+    die "fs-ext native addon was not built: node-gyp failed. Build log: $log"
+  fi
+  rm -f "$log"
 fi
 npm run build </dev/null
 "$NODE" --input-type=module -e 'import "fs-ext"; import "./dist/bridge.js"'
@@ -58,7 +90,6 @@ fi
 [[ -f "$TOKEN" && ! -L "$TOKEN" ]] && grep -q '[^[:space:]]' "$TOKEN" || die "Invalid owner token file"
 chmod 600 "$TOKEN"
 tmp=$(mktemp "$LAUNCHER.XXXXXX")
-trap 'rm -f "$tmp"' EXIT
 {
   echo '#!/usr/bin/env bash'
   echo 'set -euo pipefail'

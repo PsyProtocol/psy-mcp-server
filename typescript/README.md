@@ -5,7 +5,10 @@ The lockfile selects the Psy SDK. Wallet operations use a separate WASM session
 for each provider. Restoring a wallet requires the configured proof proxy to
 serve its circuit data. Private keys stay local during public key derivation.
 
-From this directory, run `npm ci` and `npm run build`. Configure the MCP host
+From this directory, run `npm ci` and `npm run build`. `npm test` builds and
+runs the tests. The `fs-ext` dependency compiles a native addon and needs
+`make`, a C++ compiler and Python. npm 12 runs its install script because
+`allowScripts` in `package.json` approves that one package. Configure the MCP host
 to launch `node` with the absolute path to `dist/server.js`. All network endpoints come from the selected entry in
 `config.json`. Use `--config <file>` or `PSY_CONFIG` to select a config file.
 For example, `node dist/server.js --network testnet` selects the configured
