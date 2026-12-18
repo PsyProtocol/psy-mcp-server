@@ -1146,6 +1146,20 @@ impl PolicyEngine {
         id
     }
 
+    /// Ids of every policy bound to this wallet, active or paused, as last
+    /// saved by any server process. Sorted, so the answer is stable.
+    pub fn policy_ids_for_wallet(&mut self, network: &str, user_id: u64) -> Vec<String> {
+        self.reload_policies();
+        let mut ids: Vec<String> = self
+            .policies
+            .iter()
+            .filter(|(_, policy)| policy.bound_user_id == Some(user_id) && policy.bound_network.as_deref() == Some(network))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     pub fn create_policy_for(
         &mut self,
         wallet: (&str, u64),
@@ -2937,6 +2951,25 @@ mod tests {
         );
         // Even a wide-open one: this IS the owner's setup call.
         assert!(e.creation_widens(&open_limits(), &None, &[]).is_none());
+    }
+
+    /// Importing a wallet that is already governed must find its policies,
+    /// including one another server process created, instead of adding one.
+    #[test]
+    fn a_wallet_reports_the_policies_already_bound_to_it() {
+        let dir = std::env::temp_dir().join(format!("psy-policy-bound-{}", rand_hex(8)));
+        let mut first = PolicyEngine::load_or_new(&dir);
+        let mut second = PolicyEngine::load_or_new(&dir);
+        let allow = |_: &str| Ok(());
+        let (limits, recipients, methods) = narrow();
+        assert!(second.policy_ids_for_wallet("testnet", 1).is_empty());
+        let id = first.create_policy_for(("testnet", 1), "agent", limits, recipients, methods, allow).unwrap();
+        assert_eq!(second.policy_ids_for_wallet("testnet", 1), vec![id.clone()], "sees the other process's policy");
+        assert!(second.policy_ids_for_wallet("testnet", 2).is_empty(), "another wallet has none");
+        assert!(second.policy_ids_for_wallet("devnet", 1).is_empty(), "the same id on another network has none");
+        assert!(first.pause(&id));
+        assert_eq!(second.policy_ids_for_wallet("testnet", 1), vec![id], "a paused policy still governs the wallet");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
