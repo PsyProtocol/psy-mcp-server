@@ -17,6 +17,9 @@ mod network;
 #[path = "../src/policy.rs"]
 mod policy;
 #[allow(dead_code, unused_imports)]
+#[path = "../src/services_http.rs"]
+mod services_http;
+#[allow(dead_code, unused_imports)]
 #[path = "../src/wallet.rs"]
 mod wallet;
 
@@ -42,6 +45,7 @@ fn identical_claim_ids_are_persisted_in_different_network_subtrees() {
         index_confirmed: true,
         l1_tx_hash: None,
         claimed: false,
+        claim_end_cap: None,
         delivered: false,
         deposit_proof_json: None,
         nostr_event_ids: Vec::new(),
@@ -77,6 +81,7 @@ fn unconfirmed_deposit(note_secret: [u64; 4]) -> wallet::DepositNote {
         index_confirmed: false,
         l1_tx_hash: None,
         claimed: false,
+        claim_end_cap: None,
         delivered: false,
         deposit_proof_json: None,
         nostr_event_ids: Vec::new(),

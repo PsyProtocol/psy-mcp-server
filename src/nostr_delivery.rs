@@ -22,8 +22,17 @@ use futures_util::{SinkExt, StreamExt};
 use nostr::nips::nip44::{self, Version};
 use nostr::{EventBuilder, JsonUtil, Keys, Kind, PublicKey, Tag, TagKind};
 use std::borrow::Cow;
+use std::time::Duration;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+
+/// Longest wait for a relay connection to open, and for one message to be
+/// written to it.
+const RELAY_IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Longest wait for the closing handshake; the events are already
+/// acknowledged or refused by then.
+const RELAY_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The tag the recipient wallets' Nostr drain filters private-transfer notes on.
 const TRANSFER_PROOF_TAG: &str = "psy_private_transfer_proof";
@@ -286,12 +295,14 @@ pub async fn publish_event(relay_url: &str, event_json: &str) -> Result<String> 
         .ok_or_else(|| anyhow!("event has no id"))?
         .to_string();
 
-    let (mut ws, _) = connect_async(relay_url)
+    let (mut ws, _) = tokio::time::timeout(RELAY_IO_TIMEOUT, connect_async(relay_url))
         .await
+        .map_err(|_| anyhow!("connect to relay {relay_url} timed out after {}s", RELAY_IO_TIMEOUT.as_secs()))?
         .with_context(|| format!("connect to relay {relay_url} failed"))?;
     let msg = serde_json::json!(["EVENT", event]).to_string();
-    ws.send(Message::Text(msg))
+    tokio::time::timeout(RELAY_IO_TIMEOUT, ws.send(Message::Text(msg)))
         .await
+        .map_err(|_| anyhow!("relay send timed out after {}s", RELAY_IO_TIMEOUT.as_secs()))?
         .context("relay send failed")?;
 
     // Await the relay's ["OK", <id>, <accepted>, <reason>].
@@ -321,7 +332,7 @@ pub async fn publish_event(relay_url: &str, event_json: &str) -> Result<String> 
     })
     .await;
 
-    let _ = ws.close(None).await;
+    let _ = tokio::time::timeout(RELAY_CLOSE_TIMEOUT, ws.close(None)).await;
     match deadline {
         Ok(inner) => inner.map(|_| event_id),
         Err(_) => Err(anyhow!("publish timed out after 15s")),
@@ -405,8 +416,14 @@ pub fn build_note_events(
 /// One connection per event trips relay rate limits ("too many concurrent
 /// connects"); a delivery is only complete when EVERY chunk is accepted.
 pub async fn publish_events(relay_url: &str, events: &[String]) -> Result<Vec<String>> {
-    let (mut ws, _) = connect_async(relay_url)
+    publish_events_within(relay_url, events, RELAY_IO_TIMEOUT).await
+}
+
+/// `publish_events` with an explicit bound on the connect and on each write.
+async fn publish_events_within(relay_url: &str, events: &[String], io_timeout: Duration) -> Result<Vec<String>> {
+    let (mut ws, _) = tokio::time::timeout(io_timeout, connect_async(relay_url))
         .await
+        .map_err(|_| anyhow!("connect to relay {relay_url} timed out after {}s", io_timeout.as_secs_f32()))?
         .with_context(|| format!("connect to relay {relay_url} failed"))?;
     let mut ids = Vec::with_capacity(events.len());
     for event_json in events {
@@ -417,8 +434,9 @@ pub async fn publish_events(relay_url: &str, events: &[String]) -> Result<Vec<St
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("event has no id"))?
             .to_string();
-        ws.send(Message::Text(serde_json::json!(["EVENT", event]).to_string()))
+        tokio::time::timeout(io_timeout, ws.send(Message::Text(serde_json::json!(["EVENT", event]).to_string())))
             .await
+            .map_err(|_| anyhow!("relay send timed out after {}s", io_timeout.as_secs_f32()))?
             .context("relay send failed")?;
         let ack = tokio::time::timeout(std::time::Duration::from_secs(20), async {
             while let Some(msg) = ws.next().await {
@@ -447,12 +465,12 @@ pub async fn publish_events(relay_url: &str, events: &[String]) -> Result<Vec<St
         .map_err(|_| anyhow!("publish timed out after 20s"))
         .and_then(|inner| inner);
         if let Err(e) = ack {
-            let _ = ws.close(None).await;
+            let _ = tokio::time::timeout(RELAY_CLOSE_TIMEOUT, ws.close(None)).await;
             return Err(e.context(format!("chunk {}/{} was not accepted", ids.len() + 1, events.len())));
         }
         ids.push(event_id);
     }
-    let _ = ws.close(None).await;
+    let _ = tokio::time::timeout(RELAY_CLOSE_TIMEOUT, ws.close(None)).await;
     Ok(ids)
 }
 
@@ -498,6 +516,99 @@ pub fn reassemble_payloads(decrypted: Vec<String>) -> Vec<String> {
 mod tests {
     use super::*;
     use nostr::Event;
+
+    /// What `private_transfer` publishes must be what the inbox drain can claim.
+    #[test]
+    fn own_private_transfer_events_open_into_one_claimable_note() {
+        let recipient = Keys::generate();
+        let words = |first: u64| [first, first + 1, first + 2, first + 3];
+        let strings = |limbs: [u64; 4]| limbs.map(|limb| limb.to_string());
+        let envelope = serde_json::json!({
+            "nullifier": strings(words(5)), "note_commitment": strings(words(0x11)), "owner": strings(words(1)),
+            "amount": "4000000000", "user_tree_root": strings(words(20)),
+            "checkpoint_id": "100", "note_root_slot": "3", "note_proof_bincode_b64": "cHJvb2Y=",
+        })
+        .to_string();
+        let events = build_private_transfer_events(
+            &recipient.public_key().to_hex(), 4_000_000_000, 0, "tx-hash",
+            &words(0x11), &envelope, &words(9), &words(13), &words(1), &words(5),
+        )
+        .unwrap();
+
+        let opened: Vec<Option<String>> =
+            events.iter().map(|event| open_claimable_note(recipient.secret_key(), event).unwrap()).collect();
+        assert!(opened[0].is_some(), "the proof event carries the note");
+        assert!(opened[1].is_none(), "the secrets event is a companion, not a second note");
+
+        let payloads = reassemble_payloads(opened.into_iter().flatten().collect());
+        assert_eq!(payloads.len(), 1);
+        let note = crate::wallet::IncomingPrivateNote::parse(&payloads[0]).unwrap();
+        assert_eq!(note.nullifier, words(5));
+        assert_eq!(note.amount, 4_000_000_000);
+    }
+
+    /// A tool caller may paste the proof event's content instead of the inner envelope.
+    #[test]
+    fn a_proof_event_body_parses_as_a_note() {
+        let strings = |first: u64| [first, first + 1, first + 2, first + 3].map(|limb| limb.to_string());
+        let envelope = serde_json::json!({
+            "nullifier": strings(5), "note_commitment": strings(0x11), "owner": strings(1),
+            "amount": "7", "user_tree_root": strings(20),
+            "checkpoint_id": "100", "note_root_slot": "3", "note_proof_bincode_b64": "cHJvb2Y=",
+        })
+        .to_string();
+        let body = serde_json::json!({ "type": TRANSFER_PROOF_TAG, "note_proof_raw": envelope }).to_string();
+        assert_eq!(crate::wallet::IncomingPrivateNote::parse(&body).unwrap().amount, 7);
+    }
+
+    /// Notes in the older gift-wrapped form still open through the same entry point.
+    #[test]
+    fn gift_wrapped_notes_still_open() {
+        let recipient = Keys::generate();
+        let payload = r#"{"type":"psy_private_payment","amount":"1000","shieldAddress":"a:b:c:d"}"#;
+        let events = build_note_events(&recipient.public_key().to_hex(), payload, &[1, 2, 3, 4], &[5, 6, 7, 8]).unwrap();
+        assert_eq!(open_claimable_note(recipient.secret_key(), &events[0]).unwrap().as_deref(), Some(payload));
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_never_completes_the_handshake_times_out() {
+        // Accepts the TCP connection and then says nothing.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            drop(socket);
+        });
+        let started = std::time::Instant::now();
+        let event = serde_json::json!({ "id": "abc" }).to_string();
+        let err = publish_events_within(&url, &[event], Duration::from_millis(200))
+            .await
+            .expect_err("a silent relay must not hold the call");
+        assert!(started.elapsed() < Duration::from_secs(2), "returned after {:?}", started.elapsed());
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_stops_reading_times_out_the_send() {
+        // Completes the websocket handshake and then never reads, so a large
+        // message cannot be written once the socket buffers fill.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            drop(ws);
+        });
+        let started = std::time::Instant::now();
+        let event = serde_json::json!({ "id": "abc", "content": "x".repeat(48 * 1024 * 1024) }).to_string();
+        let err = publish_events_within(&url, &[event], Duration::from_millis(300))
+            .await
+            .expect_err("a relay that stops reading must not hold the call");
+        assert!(started.elapsed() < Duration::from_secs(2), "returned after {:?}", started.elapsed());
+        assert!(format!("{err:#}").contains("send timed out"), "{err:#}");
+    }
 
     #[test]
     fn private_transfer_pair_matches_wallet_contract_and_carries_secrets() {
@@ -562,6 +673,7 @@ mod tests {
             index_confirmed: true,
             l1_tx_hash: Some("0xdeposit".into()),
             claimed: false,
+            claim_end_cap: None,
             delivered: false,
             deposit_proof_json: None,
             nostr_event_ids: Vec::new(),
@@ -754,6 +866,42 @@ pub fn open_note(secret: &nostr::SecretKey, wrapped: &str) -> Result<String> {
             .context("could not open the seal"),
         Err(_) => Ok(seal_json),
     }
+}
+
+/// Open one inbox entry into the note payload it carries, if it carries one.
+///
+/// The current wallet format publishes a private transfer as two events: a
+/// proof event whose content is plain JSON holding the note envelope in
+/// `note_proof_raw`, and an encrypted secrets event. Only the proof event is a
+/// claimable note. The secrets event and the deposit pair travel through the
+/// same inbox and yield `None`. Anything else is the gift-wrapped or plaintext
+/// form and goes through `open_note`.
+pub fn open_claimable_note(secret: &nostr::SecretKey, wrapped: &str) -> Result<Option<String>> {
+    if let Ok(event) = nostr::Event::from_json(wrapped.trim()) {
+        let label = event.tags.iter().find_map(|tag| match tag.as_slice() {
+            [name, value, ..] if name == "t" => Some(value.as_str()),
+            _ => None,
+        });
+        match label {
+            // Gift-wrapped notes carry the same tag with encrypted content, so
+            // the content decides: only a JSON object is the plain proof form.
+            Some(TRANSFER_PROOF_TAG) => {
+                if let Ok(content @ serde_json::Value::Object(_)) = serde_json::from_str(&event.content) {
+                    let envelope = match content.get("note_proof_raw") {
+                        Some(serde_json::Value::String(raw)) => raw.clone(),
+                        _ => content
+                            .get("note_proof")
+                            .map(|proof| proof.to_string())
+                            .ok_or_else(|| anyhow!("proof event carries no note proof"))?,
+                    };
+                    return Ok(Some(envelope));
+                }
+            }
+            Some(TRANSFER_SECRETS_TAG | "psy_deposit_proof" | "psy_deposit_secrets") => return Ok(None),
+            _ => {}
+        }
+    }
+    open_note(secret, wrapped).map(Some)
 }
 
 /// One note as psy-services returns it.

@@ -198,8 +198,12 @@ fn stress_02b_a_revoked_agent_stops_mid_swarm_without_disturbing_the_others() {
                 revoked.store(true, Ordering::SeqCst);
             }
             let idx = t % 4;
+            // Read the flag BEFORE authorizing. Reading it afterwards counted
+            // a spend granted just before the revoke, by the other thread that
+            // shares this token, as one granted after it.
+            let already_revoked = revoked.load(Ordering::SeqCst);
             let ok = shared.lock().unwrap().authorize(&tokens[idx], "204800", 1, "transfer").is_ok();
-            if idx == 0 && ok && revoked.load(Ordering::SeqCst) {
+            if idx == 0 && ok && already_revoked {
                 after_revoke.fetch_add(1, Ordering::Relaxed);
             }
         });

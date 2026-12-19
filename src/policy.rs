@@ -115,8 +115,9 @@ fn month_index() -> u64 {
 /// "Psy-00001234" and a tool passing user id `1234` mean the same principal.
 ///
 /// Handles the four shapes a Psy payee is named by:
-///   * URL (an x402 seller)      → bare host, port kept (`localhost:8402` and
-///     `localhost:9999` are different sellers)
+///   * URL (an x402 seller)      → the host the HTTP client connects to, with
+///     any non-default port (`localhost:8402` and `localhost:9999` are
+///     different sellers)
 ///   * `Psy-00001234` / `01234`  → the decimal user id, `1234`
 ///   * `0x<hex>` shielded address → lowercase hex; keep `0x` for digit-only
 ///     payloads so an address cannot authorize a decimal user id (or vice versa)
@@ -126,12 +127,36 @@ pub fn normalize_recipient(raw: &str) -> String {
     if s.is_empty() {
         return s;
     }
-    if let Some((_scheme, rest)) = s.split_once("://") {
-        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-        // Strip any userinfo (`user:pass@host`) — the host is the identity.
-        let host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host);
-        return host.trim_end_matches('.').to_string();
+    if let Some(host) = web_host(&s) {
+        // A host that would itself read as another kind of name (a Psy id, a
+        // number, a URL) keeps its whole spelling, so it can only ever match
+        // an allowlist entry written the same way.
+        return if web_host(&host).is_none() && normalize_name(host.clone()) == host { host } else { s };
     }
+    normalize_name(s)
+}
+
+/// The host (plus non-default port) an HTTP or WebSocket client would connect
+/// to for `s`, taken from the same URL parser the client uses. A hand-written
+/// split disagrees with that parser on forms such as `https://a\@b/` and
+/// `https:a/x://b`, and the allowlist must judge the host actually contacted.
+fn web_host(s: &str) -> Option<String> {
+    let url = reqwest::Url::parse(s).ok()?;
+    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
+        return None;
+    }
+    let host = url.host_str()?.trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
+/// Canonical spelling of a name that is not a web URL.
+fn normalize_name(s: String) -> String {
     if let Some(digits) = s.strip_prefix("psy-") {
         if let Ok(n) = digits.parse::<u128>() {
             return n.to_string();
@@ -1121,6 +1146,20 @@ impl PolicyEngine {
         id
     }
 
+    /// Ids of every policy bound to this wallet, active or paused, as last
+    /// saved by any server process. Sorted, so the answer is stable.
+    pub fn policy_ids_for_wallet(&mut self, network: &str, user_id: u64) -> Vec<String> {
+        self.reload_policies();
+        let mut ids: Vec<String> = self
+            .policies
+            .iter()
+            .filter(|(_, policy)| policy.bound_user_id == Some(user_id) && policy.bound_network.as_deref() == Some(network))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     pub fn create_policy_for(
         &mut self,
         wallet: (&str, u64),
@@ -1280,6 +1319,8 @@ impl PolicyEngine {
             }
         }
         let mut selected = None;
+        // Refusals found while choosing: (policy, agent, recipient, amount, method, reason).
+        let mut refusals: Vec<(String, String, String, u64, String, String)> = Vec::new();
         for (id, policy) in &self.policies {
             if requested.is_some_and(|wanted| wanted != id) { continue; }
             // A legacy unbound policy can still be used via its existing session.
@@ -1297,16 +1338,30 @@ impl PolicyEngine {
                 preview.spent_today = preview.spent_today.saturating_add(leg.amount);
                 preview.spent_this_month = preview.spent_this_month.saturating_add(leg.amount);
                 preview.spent_total = preview.spent_total.saturating_add(leg.amount);
-                reason
+                reason.map(|reason| (leg, reason))
             });
-            if let Some(reason) = denial {
-                if requested.is_some() { anyhow::bail!("{reason}"); }
+            if let Some((leg, reason)) = denial {
+                refusals.push((id.clone(), policy.agent_id.clone(), leg.recipient.clone().unwrap_or_default(),
+                    leg.amount, leg.method.clone(), reason));
                 continue;
             }
             anyhow::ensure!(selected.is_none(), "multiple wallet policies permit this operation; specify policy_id in prepare");
             selected = Some(id.clone());
         }
-        selected.ok_or_else(|| anyhow!("no active policy permits this operation for the selected wallet"))
+        if let Some(id) = selected {
+            return Ok(id);
+        }
+        let named = requested.is_some();
+        // Nothing permits it. Record why, as a refused payment would be, so a
+        // preview cannot probe the allowlist or the caps without the owner
+        // seeing it in the blocked attempts.
+        for (policy_id, agent, recipient, amount, method, reason) in &refusals {
+            self.record_denial(policy_id, agent, recipient, *amount, method, reason);
+        }
+        match (named, refusals.into_iter().next()) {
+            (true, Some(refusal)) => Err(anyhow!("{}", refusal.5)),
+            _ => Err(anyhow!("no active policy permits this operation for the selected wallet")),
+        }
     }
 
     pub fn active_auto_session(&self) -> Option<AutoSession> {
@@ -1572,6 +1627,34 @@ impl PolicyEngine {
         allowed_recipients: Option<Option<Vec<String>>>,
         allowed_methods: Vec<String>,
     ) -> anyhow::Result<()> {
+        self.update_policy_removing(policy_id, per_transaction, per_day, per_month, total_budget, allowed_recipients, allowed_methods, &[])
+    }
+
+    /// `update_policy`, then clear the limits named in `remove` (rmcp cannot
+    /// deliver a JSON null, so naming a limit is how a caller removes it).
+    /// The edit and the removals are one change: one file lock, one reload,
+    /// one save, and an unknown name refuses the whole edit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_policy_removing(
+        &mut self,
+        policy_id: &str,
+        per_transaction: Option<u64>,
+        per_day: Option<u64>,
+        per_month: Option<Option<u64>>,
+        total_budget: Option<Option<u64>>,
+        allowed_recipients: Option<Option<Vec<String>>>,
+        allowed_methods: Vec<String>,
+        remove: &[String],
+    ) -> anyhow::Result<()> {
+        let (mut no_month, mut no_total, mut any_recipient) = (false, false, false);
+        for name in remove {
+            match name.as_str() {
+                "perMonth" | "per_month" | "per_month_nano" => no_month = true,
+                "totalBudget" | "total_budget" | "total_budget_nano" => no_total = true,
+                "allowedRecipients" | "allowed_recipients" => any_recipient = true,
+                _ => anyhow::bail!("unknown limit: {name}"),
+            }
+        }
         let _guard = self.lock_and_reload();
         let policy = self
             .policies
@@ -1596,29 +1679,19 @@ impl PolicyEngine {
         if !allowed_methods.is_empty() {
             policy.allowed_methods = allowed_methods;
         }
-        self.save();
-        Ok(())
-    }
-    /// Explicitly clear named caps (rmcp cannot deliver JSON null, so "pass
-    /// null to clear" is impossible — this is the supported way to remove a cap).
-    pub fn remove_limits(&mut self, policy_id: &str, names: &[String]) -> anyhow::Result<()> {
-        // Called with the policy lock ALREADY held (update_policy); do not
-        // re-lock. lock_and_reload inside would deadlock.
-        let policy = self
-            .policies
-            .get_mut(policy_id)
-            .ok_or_else(|| anyhow::anyhow!("policy not found"))?;
-        for name in names {
-            match name.as_str() {
-                "perMonth" | "per_month" | "per_month_nano" => policy.limits.per_month = None,
-                "totalBudget" | "total_budget" | "total_budget_nano" => policy.limits.total_budget = None,
-                "allowedRecipients" | "allowed_recipients" => policy.allowed_recipients = None,
-                _ => return Err(anyhow::anyhow!("unknown limit: {name}")),
-            }
+        if no_month {
+            policy.limits.per_month = None;
+        }
+        if no_total {
+            policy.limits.total_budget = None;
+        }
+        if any_recipient {
+            policy.allowed_recipients = None;
         }
         self.save();
         Ok(())
     }
+
     pub fn revoke(&mut self, token: &str) -> bool {
         self.sessions.remove(token).is_some()
     }
@@ -2174,18 +2247,22 @@ impl PolicyEngine {
                 denials.push((i, (*recipient).to_string(), *amount, reason));
                 continue;
             }
-            scratch.spent_today = scratch
-                .spent_today
-                .checked_add(*amount)
-                .expect("denial_reason already verified this addition does not overflow");
-            scratch.spent_this_month = scratch
-                .spent_this_month
-                .checked_add(*amount)
-                .expect("denial_reason already verified this addition does not overflow");
-            scratch.spent_total = scratch
-                .spent_total
-                .checked_add(*amount)
-                .expect("denial_reason already verified this addition does not overflow");
+            // denial_reason bounds a counter only where a cap exists, so the
+            // 30-day and lifetime counters of an uncapped policy can still
+            // overflow here. Refuse the leg: a panic would poison the policy
+            // mutex and stop every later tool call.
+            let sums = (
+                scratch.spent_today.checked_add(*amount),
+                scratch.spent_this_month.checked_add(*amount),
+                scratch.spent_total.checked_add(*amount),
+            );
+            let (Some(today), Some(month), Some(total)) = sums else {
+                denials.push((i, (*recipient).to_string(), *amount, "this payment would overflow a spend counter".to_string()));
+                continue;
+            };
+            scratch.spent_today = today;
+            scratch.spent_this_month = month;
+            scratch.spent_total = total;
         }
 
         if !denials.is_empty() {
@@ -2912,6 +2989,84 @@ mod tests {
         );
         // Even a wide-open one: this IS the owner's setup call.
         assert!(e.creation_widens(&open_limits(), &None, &[]).is_none());
+    }
+
+    /// Removing a limit is part of the edit: one locked section, one save,
+    /// and the removal reaches the shared file.
+    #[test]
+    fn an_edit_removes_named_limits_in_the_same_saved_change() {
+        let dir = std::env::temp_dir().join(format!("psy-policy-remove-{}", rand_hex(8)));
+        let mut owner = PolicyEngine::load_or_new(&dir);
+        let mut other = PolicyEngine::load_or_new(&dir);
+        let (limits, recipients, methods) = narrow();
+        let id = owner.create_policy_for(("testnet", 1), "agent", limits, recipients, methods, |_| Ok(())).unwrap();
+        // Another process pauses the policy before the edit lands.
+        other.set_current_wallet("testnet", 1);
+        assert!(other.pause(&id));
+        owner
+            .update_policy_removing(&id, None, Some(3_000_000_000), None, None, None, vec![], &["perMonth".into(), "allowedRecipients".into()])
+            .unwrap();
+        let saved = PolicyEngine::load_or_new(&dir);
+        let policy = &saved.policies[&id];
+        assert_eq!(policy.limits.per_day, 3_000_000_000);
+        assert_eq!(policy.limits.per_month, None);
+        assert_eq!(policy.allowed_recipients, None);
+        assert_eq!(policy.limits.total_budget, Some(20_000_000_000), "a limit not named stays");
+        assert!(!policy.active, "the other process's pause survives the edit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_naming_an_unknown_limit_changes_nothing() {
+        let mut engine = PolicyEngine::new();
+        let (limits, recipients, methods) = narrow();
+        let id = engine.create_policy("agent", limits, recipients, methods);
+        let refused = engine
+            .update_policy_removing(&id, None, Some(3_000_000_000), None, None, None, vec![], &["perMonth".into(), "perYear".into()])
+            .unwrap_err();
+        assert!(refused.to_string().contains("perYear"), "{refused}");
+        let policy = &engine.policies[&id];
+        assert_eq!(policy.limits.per_day, 2_000_000_000, "the cap edit must not land without the removal");
+        assert_eq!(policy.limits.per_month, Some(10_000_000_000));
+    }
+
+    /// With no 30-day or lifetime cap nothing bounds those counters, so the
+    /// batch must refuse an addition that overflows them instead of panicking
+    /// while it holds the policy mutex.
+    #[test]
+    fn a_batch_that_would_overflow_an_uncapped_counter_is_refused() {
+        for counter in ["month", "total"] {
+            let mut engine = PolicyEngine::new();
+            let id = engine.create_policy("agent", open_limits(), None, vec!["transfer".into()]);
+            let (session, _) = engine.issue_session(&id, 60, None).unwrap();
+            let policy = engine.policies.get_mut(&id).unwrap();
+            match counter {
+                "month" => policy.spent_this_month = u64::MAX - 1,
+                _ => policy.spent_total = u64::MAX - 1,
+            }
+            let refused = engine.authorize_batch(&session, &[("1", 1), ("2", 5)], "transfer").unwrap_err().to_string();
+            assert!(refused.contains("nothing was sent") && refused.contains("overflow"), "{counter}: {refused}");
+            assert_eq!(engine.policies[&id].spent_today, 0, "{counter}: a refused batch charges nothing");
+        }
+    }
+
+    /// Importing a wallet that is already governed must find its policies,
+    /// including one another server process created, instead of adding one.
+    #[test]
+    fn a_wallet_reports_the_policies_already_bound_to_it() {
+        let dir = std::env::temp_dir().join(format!("psy-policy-bound-{}", rand_hex(8)));
+        let mut first = PolicyEngine::load_or_new(&dir);
+        let mut second = PolicyEngine::load_or_new(&dir);
+        let allow = |_: &str| Ok(());
+        let (limits, recipients, methods) = narrow();
+        assert!(second.policy_ids_for_wallet("testnet", 1).is_empty());
+        let id = first.create_policy_for(("testnet", 1), "agent", limits, recipients, methods, allow).unwrap();
+        assert_eq!(second.policy_ids_for_wallet("testnet", 1), vec![id.clone()], "sees the other process's policy");
+        assert!(second.policy_ids_for_wallet("testnet", 2).is_empty(), "another wallet has none");
+        assert!(second.policy_ids_for_wallet("devnet", 1).is_empty(), "the same id on another network has none");
+        assert!(first.pause(&id));
+        assert_eq!(second.policy_ids_for_wallet("testnet", 1), vec![id], "a paused policy still governs the wallet");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

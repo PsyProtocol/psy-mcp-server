@@ -31,6 +31,17 @@ type Prepared = { publicKey: string, userId: bigint, envelope: string, traceHash
 type Signed = Prepared & { signature: string };
 type Proof = Signed & { endcap: string };
 
+// submit_endcap_job_json rejects with Error("Error submitting endcap job: " + the outermost Rust error).
+// Only the SDK's own two state checks mean the EndCap was not delivered: they run before the first
+// send, and again only before a retry that follows a refusal the edge gave before storing anything.
+// Every reply from an edge stays unknown, including its "start leaf changed" reply (-32001), which can
+// follow delivery through another edge, as can a busy reply (-32009), a duplicate ("has already been
+// submitted") and a transport failure.
+const definiteRejections = [
+  /^Error submitting endcap job: stale trace anchor: user \d+ start_user_leaf_hash changed while proving; /,
+  /^Error submitting endcap job: stale nonce: chain state advanced while building this tx, /,
+];
+
 // The SDK's high-level prover is a process singleton. Each operation needs its own network and key lifetime.
 export class PsyProvider extends JsonRpcProvider {
   private server?: WasmRpcServer;
@@ -70,6 +81,8 @@ export class PsyProvider extends JsonRpcProvider {
       const output = JSON.parse(await this.wasm.submit_endcap_job_json(tx.envelope, tx.endcap));
       if (output?.type !== "submit" || hash(output.data?.tx_hash) !== tx.traceHash) throw Error("Unexpected EndCap receipt");
     } catch (cause) {
+      if (cause instanceof Error && definiteRejections.some(shape => shape.test(cause.message)))
+        throw Object.assign(new Error("Transaction rejected: wallet state changed before submission. Prepare it again", { cause }), { code: "TRANSACTION_REJECTED" });
       throw Object.assign(new Error("Check inclusion before retrying", { cause }), { code: "SUBMISSION_UNKNOWN" });
     }
     return { hash: tx.hash, fromCheckpoint };

@@ -42,9 +42,12 @@ const header = z.object({ x402Version: z.literal(1), scheme: z.literal("exact"),
   txHash: z.string().trim().min(1), payerUserId: uint, recipientUserId: uint, amount: uint.optional(), amountNano: uint.optional(),
   contractId: uint, resource: z.string().optional(),
 }) });
+// The price and its asset come from the seller. The header is the presenter's claim and is only compared with them.
+const tokenContracts: Record<string, bigint> = { PSY: 0n, USDT: 4n, USDT_P: 4n };
 const args = z.object({ psy_network: z.string().optional(), x_payment: z.string(),
-  settlement_wait_seconds: z.number().int().nonnegative().default(90), expectedAmount: z.number().int().nonnegative().optional(),
-  services_url: z.string().optional(), max_age_checkpoints: z.number().int().nonnegative().default(240) });
+  settlement_wait_seconds: z.number().int().nonnegative().default(90), expectedAmount: z.number().int().positive(),
+  expectedAsset: z.union([z.string(), z.number().int().nonnegative()]),
+  services_url: z.string().optional(), max_age_checkpoints: z.number().int().nonnegative().default(240) }).strict();
 const rowSchema = z.object({ tx_hash: z.string().trim().min(1), sender_user_id: uint, recipient_user_id: uint,
   amount: uint, contract_id: uint, checkpoint_id: uint, kind: z.literal("public_transfer") });
 export function registerVerifier(server: McpServer, config: PsyConfig, currentUser: (network: string) => Promise<number>,
@@ -60,7 +63,11 @@ export function registerVerifier(server: McpServer, config: PsyConfig, currentUs
       const p = decoded.payload;
       const amount = p.amount ?? p.amountNano;
       gate = "amount";
-      if (amount === undefined || amount === 0n || amount < BigInt(a.expectedAmount ?? 0)) throw new Error("Receipt does not cover the price");
+      if (amount === undefined || amount < BigInt(a.expectedAmount)) throw new Error("Receipt does not cover the price");
+      gate = "asset";
+      const asset = typeof a.expectedAsset === "number" ? BigInt(a.expectedAsset) : tokenContracts[a.expectedAsset.trim().toUpperCase()];
+      if (asset === undefined) throw new Error("Unknown expected asset. Use PSY, USDT, USDT_P or a contract ID");
+      if (p.contractId !== asset) throw new Error("Receipt pays a different asset");
       gate = "recipient";
       if (BigInt(await currentUser(network)) !== p.recipientUserId) throw new Error("Receipt is for another wallet");
       gate = "url";
@@ -83,7 +90,7 @@ export function registerVerifier(server: McpServer, config: PsyConfig, currentUs
           const parsed = rowSchema.safeParse(rawRow);
           if (!parsed.success) return [];
           const r = parsed.data;
-          return r.sender_user_id === p.payerUserId && r.recipient_user_id === p.recipientUserId && r.contract_id === p.contractId &&
+          return r.sender_user_id === p.payerUserId && r.recipient_user_id === p.recipientUserId && r.contract_id === asset &&
             r.amount >= amount && r.checkpoint_id <= latest && latest - r.checkpoint_id <= BigInt(a.max_age_checkpoints) ? [r] : [];
         }) as z.infer<typeof rowSchema>[];
         const row = matches.find(r => r.tx_hash === p.txHash) ?? matches[0];
@@ -91,7 +98,8 @@ export function registerVerifier(server: McpServer, config: PsyConfig, currentUs
           gate = "replay";
           if (!await consumeReceipt(directory, network, row.tx_hash)) throw new Error("Payment was already consumed");
           return { content: [{ type: "text", text: PsyJSON.stringify({ status: "ok", valid: true, txHash: p.txHash,
-            payerUserId: p.payerUserId, recipientUserId: p.recipientUserId, amount: row.amount, checkpointId: row.checkpoint_id, resource: p.resource }) }] };
+            payerUserId: p.payerUserId, recipientUserId: p.recipientUserId, amount: row.amount, contractId: row.contract_id,
+            checkpointId: row.checkpoint_id, resource: p.resource }) }] };
         }
         gate = "unsettled";
         if (Date.now() >= deadline) throw new Error("No matching recent settled transfer");

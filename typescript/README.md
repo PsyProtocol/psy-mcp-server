@@ -5,7 +5,10 @@ The lockfile selects the Psy SDK. Wallet operations use a separate WASM session
 for each provider. Restoring a wallet requires the configured proof proxy to
 serve its circuit data. Private keys stay local during public key derivation.
 
-From this directory, run `npm ci` and `npm run build`. Configure the MCP host
+From this directory, run `npm ci` and `npm run build`. `npm test` builds and
+runs the tests. The `fs-ext` dependency compiles a native addon and needs
+`make`, a C++ compiler and Python. npm 12 runs its install script because
+`allowScripts` in `package.json` approves that one package. Configure the MCP host
 to launch `node` with the absolute path to `dist/server.js`. All network endpoints come from the selected entry in
 `config.json`. Use `--config <file>` or `PSY_CONFIG` to select a config file.
 For example, `node dist/server.js --network testnet` selects the configured
@@ -98,14 +101,22 @@ for that network. Software-defined wallet recovery currently requires the Rust b
 
 Use Node 24 for the native server. Wallet creation previews the per-payment,
 daily, 30-day and lifetime limits and the recipient list in the host form.
-Successful execution returns a policyId. Both servers read and update `policies.json` under the same
+Successful execution returns a policyId. Load mode never adds a policy to a
+wallet that already has one on that network: it returns the existing policyId
+with `policyReused: true` (or `policyIds` when several exist) and ignores the
+limits in the request. Both servers read and update `policies.json` under the same
 `policies.lock` in the keystore. On upgrade, stop older TS processes before
 starting this version. Its first policy access imports missing IDs from
 `policies-ts.sqlite`, preserves the original database and marks the import
 complete. Existing IDs in the shared JSON retain their limits and counters.
 Use `describe_policy` to inspect a policy, `pause_policy` to stop it, and
 `resume_policy` or `update_policy` with host approval to change its authority.
-Omitted limits survive partial edits. An empty recipient list allows no payees.
+Omitted limits survive partial edits. An empty recipient list allows no payees
+and an empty `allowed_methods` list allows no methods.
+A recipient entry written as an `http` or `https` URL names an x402 seller by
+host and non-default port. The server compares it with the host of the parsed
+URL it sends the request to. An entry that looks like a URL and does not parse
+as one is refused.
 
 `issue_session` requires host approval and returns a token valid for at most
 24 hours. Sessions belong to the issuing native server process. Use
@@ -139,8 +150,12 @@ For execution, pass only the confirmation_token to `execute_transfer` and
 review the host form. The server checks balances, signs and proves through the
 SDK and rechecks the reservation before broadcast. Approval reserves the budget.
 A failed proof refunds the reservation and appears in the spend log as
-`refunded: true`. An ambiguous
-broadcast returns `submitted: null` with the end-user-leaf hash and retains
+`refunded: true`. So does a broadcast the SDK refuses before it sends,
+because the wallet state changed (stale trace anchor or stale nonce): it
+returns `submitted: false` with `code: "TRANSACTION_REJECTED"`. Every other
+broadcast error, including every reply from a Realm edge, is ambiguous: it
+returns `submitted: null` with
+`code: "SUBMISSION_UNKNOWN"` and the end-user-leaf hash and retains
 the charge. Check that hash before retrying. A successful response confirms
 submission; inclusion requires a separate chain read.
 
@@ -197,6 +212,9 @@ relative path and source, then `psyup_build` with the project name. These tools
 use the installed psyup binary and the same project layouts as the Rust server.
 Set `PSY_MCP_CONTRACTS_ROOT` to override the default `~/psy-mcp-contracts`
 directory and `PSYUP_BIN` to select a different installed binary.
+A project name starts with a letter or digit. A psyup run is stopped after
+10 minutes; `PSY_MCP_PSYUP_TIMEOUT_SECONDS` changes the limit. `write_source`
+refuses any path with a `.git` component, in any letter case.
 
 Use `prepare_call_contract` with the deployed contract_id, method_name and
 inputs. Supply large unsigned inputs as decimal strings to preserve precision.
@@ -229,9 +247,15 @@ A successful submission returns the coordinator's contract UUID.
   `prepare_x402_fetch`. A free resource returns immediately. A 402 produces a
   quote bound to the URL, seller, network, token and price. Confirm the ticket
   with `execute_x402_fetch`. A paid response includes the receipt for retry.
-  Sellers use `x402_verify` with `x_payment` and `expectedAmount`. Verification
-  checks recent indexed transfers to the active wallet and consumes the
-  matched transaction in the Rust-compatible keystore receipt journal.
+  Sellers use `x402_verify` with `x_payment`, `expectedAmount` (the price in
+  token base units, above zero) and `expectedAsset` (`PSY`, `USDT`, `USDT_P` or
+  a token contract ID). All three are required and unknown arguments are
+  refused. The receipt and the indexed transfer must both be in the expected
+  asset and cover the price. Verification checks recent indexed transfers to
+  the active wallet, consumes the matched transaction in the Rust-compatible
+  keystore receipt journal and returns its `contractId`. It does not prove who
+  presented the receipt: any party that knows a recent matching transfer can
+  present it once.
 
 ## Bridge
 

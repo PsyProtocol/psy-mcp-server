@@ -5,7 +5,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "install:codex": "PSY_INSTALL_TARGET=codex bash ../install.sh",
-    "start": "node dist/server.js"
+    "start": "node dist/server.js",
+    "test": "npm run build && node --use-env-proxy --test test/*.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.26.0",
@@ -16,11 +17,14 @@
     "ipaddr.js": "2.5.0",
     "nostr-tools": "2.26.1",
     "poseidon-goldilocks-lite": "^0.2.3",
-    "viem": "2.55.17",
+    "viem": "2.58.10",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.9.0"
+  },
+  "allowScripts": {
+    "fs-ext@2.1.1": true
   }
 }

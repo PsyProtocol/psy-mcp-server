@@ -1,6 +1,42 @@
 use super::*;
 use crate::wallet_network;
 
+/// Close out a spend whose engine call returned an error.
+///
+/// `EndCapSubmissionError` is raised only after the End Cap was sent, so the
+/// transaction may be stored even though no reply arrived. Those charges stay
+/// and the caller is told the outcome is unknown: handing the headroom back
+/// would let a retry pay twice under one charge. Any other error happened
+/// before the send, so the charges are refunded.
+pub(crate) fn spend_failure<'a>(
+    what: &str,
+    error: &anyhow::Error,
+    policy: &mut PolicyEngine,
+    charges: impl IntoIterator<Item = (&'a policy::Authorization, u64)>,
+    mut extra: serde_json::Value,
+) -> Result<CallToolResult, McpError> {
+    let submission = error.chain().find_map(|cause| cause.downcast_ref::<psy_prover::session::EndCapSubmissionError>());
+    if !extra.is_object() {
+        extra = json!({});
+    }
+    extra["gate"] = json!("execute");
+    match submission {
+        Some(submission) => {
+            extra["submitted"] = json!("unknown");
+            extra["endUserLeafHash"] = json!(submission.end_user_leaf_hash.to_string());
+            extra["note"] = json!("The transaction may have been accepted. Check inclusion before retrying; the policy charge is kept.");
+            err_json(format!("{what} submission outcome is unknown: {error:#}"), extra)
+        }
+        None => {
+            for (auth, charge) in charges {
+                policy.refund(auth, charge);
+            }
+            extra["submitted"] = json!(false);
+            err_json(format!("{what} failed: {error:#}"), extra)
+        }
+    }
+}
+
 async fn probe_endpoint(kind: &'static str, url: String) -> serde_json::Value {
     let parsed = match reqwest::Url::parse(&url) {
         Ok(parsed) => parsed,
@@ -270,12 +306,7 @@ impl PsyWalletServer {
             Ok(leaf) => {
                 ok_json(json!({ "submitted": true, "endUserLeafHash": leaf, "toUserId": a.to_user_id, "amount": a.amount_nano, "token": a.token }))
             }
-            Err(e) => {
-                // The spend never settled — give the headroom back, or a flaky
-                // chain burns the daily budget with failures.
-                self.policy.lock().unwrap().refund(&auth, charge);
-                err_json(format!("transfer failed: {e:#}"), json!({ "gate": "execute" }))
-            }
+            Err(e) => spend_failure("transfer", &e, &mut self.policy.lock().unwrap(), [(&auth, charge)], json!({})),
         }
     }
 
@@ -349,12 +380,7 @@ impl PsyWalletServer {
                 "token": a.token,
                 "note": "One proof, one fee, one transaction.",
             })),
-            Err(e) => {
-                // Nothing settled — hand the whole batch's headroom back, or a
-                // flaky chain burns the daily budget on payments that failed.
-                self.policy.lock().unwrap().refund(&auth, total_nano);
-                err_json(format!("batch transfer failed: {e:#}"), json!({ "gate": "execute", "sent": false }))
-            }
+            Err(e) => spend_failure("batch transfer", &e, &mut self.policy.lock().unwrap(), [(&auth, total_nano)], json!({})),
         }
     }
 
@@ -516,10 +542,17 @@ impl PsyWalletServer {
             Ok(url) => url,
             Err(e) => fail!(e, json!({ "gate": "config", "field": "l1_rpc_urls" })),
         };
-        let l1 = match crate::l1::L1Client::from_env(l1_rpc) {
+        let l1 = match crate::l1::L1Client::from_env(l1_rpc, l1_chain_id) {
             Ok(c) => c,
             Err(e) => fail!(format!("{e:#}"), json!({ "gate": "l1-key" })),
         };
+        // Refuse an RPC on another chain before reading balances from it.
+        if let Err(e) = l1.verify_chain().await {
+            fail!(
+                format!("{e:#}"),
+                json!({ "gate": "l1", "sourceChainIndex": a.source_chain_index, "l1ChainId": l1_chain_id })
+            );
+        }
         let token_str = match network_l1_token(&state.wallet, &network, a.source_chain_index, &a.token) {
             Some(t) => t,
             None => fail!(format!("no L1 address known for {}", a.token), json!({ "gate": "config" })),
@@ -589,6 +622,7 @@ impl PsyWalletServer {
             index_confirmed: false,
             l1_tx_hash: None,
             claimed: false,
+            claim_end_cap: None,
             delivered: false,
             deposit_proof_json: None,
             nostr_event_ids: Vec::new(),
@@ -692,11 +726,11 @@ impl PsyWalletServer {
                 let expected_index = note.expected_deposit_index;
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
                 let service_proof = loop {
-                    match load_claimable_deposit(&state.wallet, network.as_str(), Some(backup.to_string_lossy().to_string()), None, None, None).await {
+                    match load_claimable_deposit(&state.wallet, network.as_str(), Some(backup.to_string_lossy().to_string()), None, None, None, false).await {
                         Ok(DepositMaterial::Ready { proof, .. }) => break proof,
-                        Ok(DepositMaterial::AlreadyClaimed { .. }) => {
+                        Ok(DepositMaterial::ClaimSubmitted { .. }) => {
                             return err_json(
-                                "deposit settled but was already claimed before its wallet backup could be delivered".to_string(),
+                                "deposit settled, but a claim for it was submitted before its wallet backup could be delivered".to_string(),
                                 json!({ "gate": "deliver", "submitted": true, "l1TxHash": tx, "depositIndex": expected_index }),
                             );
                         }
@@ -847,14 +881,16 @@ impl PsyWalletServer {
                 None,
                 None,
                 a.services_url.as_deref(),
+                false,
             )
             .await
             {
                 Ok(material) => material,
                 Err((reason, extra)) => return err_json(reason, extra),
             };
-            let DepositMaterial::Ready { proof, note: confirmed } = loaded else {
-                return ok_json(json!({ "status": "ok", "alreadyClaimed": true, "depositIndex": note.expected_deposit_index }));
+            let (proof, confirmed) = match loaded {
+                DepositMaterial::Ready { proof, note } => (proof, note),
+                DepositMaterial::ClaimSubmitted { note } => return ok_json(note.claim_submission_report()),
             };
             // Loading may have confirmed the deposit index and moved the file;
             // later writes must go to the confirmed location.
@@ -907,7 +943,7 @@ impl PsyWalletServer {
     }
 
     #[tool(
-        description = "Claim a deposit that the bridge relayer has proved onto Psy, folding it into this wallet's balance. Reads the claim secrets saved by `deposit`, fetches the merkle proof from psy-services, verifies it locally, proves inclusion and claims. Amount-0 gated: claiming only folds in funds already addressed to this wallet."
+        description = "Claim a deposit that the bridge relayer has proved onto Psy, folding it into this wallet's balance. Reads the claim secrets saved by `deposit`, fetches the merkle proof from psy-services, verifies it locally, proves inclusion and claims. Amount-0 gated: claiming only folds in funds already addressed to this wallet. A deposit whose claim was submitted earlier is skipped; pass reclaim=true if that claim never arrived."
     )]
     async fn claim_deposit(&self, Parameters(a): Parameters<ClaimDepositArgs>) -> Result<CallToolResult, McpError> {
         let state = &self.state;
@@ -925,26 +961,30 @@ impl PsyWalletServer {
             a.deposit_index,
             a.source_chain_index,
             a.services_url.as_deref(),
+            a.reclaim,
         )
         .await
         {
             Ok(m) => m,
             Err((reason, extra)) => return err_json(reason, extra),
         };
-        let DepositMaterial::Ready { note, proof } = loaded else {
-            return ok_json(json!({ "status": "ok", "alreadyClaimed": true,
-                                   "note": "This deposit was already claimed." }));
+        let (note, proof) = match loaded {
+            DepositMaterial::Ready { note, proof } => (note, proof),
+            DepositMaterial::ClaimSubmitted { note } => return ok_json(note.claim_submission_report()),
         };
 
         match state.wallet.claim_shield_deposit(&network, &note, &proof).await {
             Ok(leaf) => {
                 let mut done = note.clone();
-                done.claimed = true;
-                let _ = done.persist(&crate::keystore::keystore_dir());
+                done.record_claim_submission(&leaf);
+                if let Err(e) = done.persist(&crate::keystore::keystore_dir()) {
+                    tracing::warn!("could not record the submitted claim for deposit {}: {e:#}", note.expected_deposit_index);
+                }
                 ok_json(json!({
                     "status": "ok", "submitted": true, "claimedBaseUnits": note.amount_base_units,
                     "token": note.l2_token_contract_id, "txHash": leaf,
                     "depositIndex": note.expected_deposit_index,
+                    "note": "The claim was submitted. Check the balance to confirm it landed; if it never does, call claim_deposit with reclaim=true.",
                 }))
             }
             Err(e) => err_json(format!("deposit claim failed: {e:#}"), json!({ "gate": "execute" })),
@@ -1015,8 +1055,9 @@ impl PsyWalletServer {
         let (mut claimed, mut total, mut failures) = (0u64, 0u64, Vec::new());
         let mut decrypted = Vec::new();
         for item in &notes {
-            match crate::nostr_delivery::open_note(&secret, &item.wrapped_note) {
-                Ok(p) => decrypted.push(p),
+            match crate::nostr_delivery::open_claimable_note(&secret, &item.wrapped_note) {
+                Ok(Some(p)) => decrypted.push(p),
+                Ok(None) => {} // a companion event, not a note
                 Err(e) => failures.push(json!({ "eventId": item.event_id, "error": format!("{e:#}") })),
             }
         }
@@ -1337,7 +1378,8 @@ impl PsyWalletServer {
 
         let mut deposit_notes: Vec<crate::wallet::DepositNote> = Vec::new();
         let mut deposit_proofs: Vec<serde_json::Value> = Vec::new();
-        let mut skipped_claimed: Vec<u64> = Vec::new();
+        // Deposits left out because a claim for them was submitted earlier.
+        let mut skipped_claimed: Vec<serde_json::Value> = Vec::new();
         let mut deposit_lookups: Vec<(Option<String>, Option<u64>, Option<u32>)> =
             a.backup_paths.iter().map(|p| (Some(p.clone()), None, None)).collect();
         deposit_lookups.extend(a.deposit_indices.iter().copied().map(|i| (None, Some(i), Some(0))));
@@ -1350,6 +1392,7 @@ impl PsyWalletServer {
                 deposit_index,
                 source_chain_index,
                 a.services_url.as_deref(),
+                false,
             )
             .await
             {
@@ -1357,7 +1400,7 @@ impl PsyWalletServer {
                     deposit_notes.push(note);
                     deposit_proofs.push(proof);
                 }
-                Ok(DepositMaterial::AlreadyClaimed { note }) => skipped_claimed.push(note.expected_deposit_index),
+                Ok(DepositMaterial::ClaimSubmitted { note }) => skipped_claimed.push(note.claim_submission_report()),
                 Err((reason, extra)) => {
                     refund_all(&mut spent_auths);
                     return err_json(reason, extra);
@@ -1413,8 +1456,9 @@ impl PsyWalletServer {
             };
             let mut decrypted = Vec::new();
             for item in &notes {
-                match crate::nostr_delivery::open_note(&secret, &item.wrapped_note) {
-                    Ok(p) => decrypted.push(p),
+                match crate::nostr_delivery::open_claimable_note(&secret, &item.wrapped_note) {
+                    Ok(Some(p)) => decrypted.push(p),
+                    Ok(None) => {} // a companion event, not a note
                     Err(e) => private_failures.push(json!({ "eventId": item.event_id, "error": format!("{e:#}") })),
                 }
             }
@@ -1463,9 +1507,9 @@ impl PsyWalletServer {
             refund_all(&mut spent_auths);
             return ok_json(json!({
                 "submitted": false,
-                "alreadyClaimed": skipped_claimed,
+                "depositsSkipped": skipped_claimed,
                 "failed": private_failures,
-                "note": "Nothing left to fold in. Deposits were already claimed and/or private notes failed to parse.",
+                "note": "Nothing left to fold in. Deposits had a claim submitted earlier and/or private notes failed to parse.",
             }));
         }
 
@@ -1487,8 +1531,10 @@ impl PsyWalletServer {
                 let mut claimed_deposits = Vec::new();
                 for note in &deposit_notes {
                     let mut done = note.clone();
-                    done.claimed = true;
-                    let _ = done.persist(&dir);
+                    done.record_claim_submission(&leaf);
+                    if let Err(e) = done.persist(&dir) {
+                        tracing::warn!("could not record the submitted claim for deposit {}: {e:#}", note.expected_deposit_index);
+                    }
                     claimed_deposits.push(note.expected_deposit_index);
                 }
                 ok_json(json!({
@@ -1502,7 +1548,7 @@ impl PsyWalletServer {
                         "senderUserId": sender, "destinationChainIndex": w.dest_chain_index, "nullifier": nullifier,
                     })).collect::<Vec<_>>(),
                     "depositsClaimed": claimed_deposits,
-                    "alreadyClaimed": skipped_claimed,
+                    "depositsSkipped": skipped_claimed,
                     "privateClaimed": private_parsed.len(),
                     "failed": private_failures,
                     "note": "One UPS proof, one fee.",
@@ -1515,13 +1561,12 @@ impl PsyWalletServer {
                 if !submitted {
                     release_unsent(&reserved_withdrawals);
                 }
-                for (auth, chg) in spent_auths.drain(..) {
-                    self.policy.lock().unwrap().refund(&auth, chg);
-                }
-                err_json(
-                    format!("claim_batch failed: {e:#}"),
+                spend_failure(
+                    "claim_batch",
+                    &e,
+                    &mut self.policy.lock().unwrap(),
+                    spent_auths.iter().map(|(auth, charge)| (auth, *charge)),
                     json!({
-                        "gate": "execute",
                         // Pre-submit failures may pin these nonces again. An uncertain
                         // submission keeps the reservation, so pinning them again is refused.
                         "withdrawReservationHeld": submitted,
@@ -1818,5 +1863,46 @@ mod destination_preflight_tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         drop(listener); // free the port so the connect fails
         assert!(destination_l1_client(url, TEST_BRIDGE.parse().unwrap(), 0, 1).await.is_err());
+    }
+
+    fn charged(amount: u64) -> (PolicyEngine, String, policy::Authorization) {
+        let mut policy = PolicyEngine::new();
+        policy.set_current_wallet("localhost", 42);
+        let policy_id = policy.create_policy("test", Limits { per_transaction: amount, per_day: amount,
+            per_month: None, total_budget: None }, None, vec!["transfer".into()]);
+        policy.authorize_auto_session(&AuthorizeAutoSessionArgs { network: "localhost".into(), user_id: 42,
+            policy_id, operations: Some(vec!["transfer".into()]), ttl_minutes: 1, max_session_total: amount }).unwrap();
+        let session = policy.auto_session_for("transfer").unwrap().session;
+        let auth = policy.authorize(&session, "7", amount, "transfer").unwrap();
+        (policy, session, auth)
+    }
+
+    fn body(result: CallToolResult) -> serde_json::Value {
+        serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
+    }
+
+    #[test]
+    fn a_spend_that_failed_before_submission_is_refunded() {
+        let (mut policy, session, auth) = charged(75);
+        let error = anyhow::anyhow!("stale nonce");
+        let out = body(spend_failure("transfer", &error, &mut policy, [(&auth, 75)], json!({})).unwrap());
+        assert_eq!(out["submitted"], false);
+        assert_eq!(out["gate"], "execute");
+        assert_eq!(policy.budget(&session).unwrap().spent_total, 0);
+    }
+
+    #[test]
+    fn a_spend_with_an_unknown_submission_outcome_keeps_its_charge() {
+        let (mut policy, session, auth) = charged(75);
+        // The engine wraps every failure after the End Cap was sent, and callers add context on top.
+        let error = anyhow::Error::from(psy_prover::session::EndCapSubmissionError {
+            end_user_leaf_hash: Default::default(), contract_slot_updates: vec![],
+            source: anyhow::anyhow!("lost response"),
+        }).context("transfer");
+        let out = body(spend_failure("transfer", &error, &mut policy, [(&auth, 75)], json!({ "toUserId": 7 })).unwrap());
+        assert_eq!(out["submitted"], "unknown");
+        assert!(out["endUserLeafHash"].is_string());
+        assert_eq!(out["toUserId"], 7, "caller fields survive");
+        assert_eq!(policy.budget(&session).unwrap().spent_total, 75, "a retry must not get the headroom back");
     }
 }

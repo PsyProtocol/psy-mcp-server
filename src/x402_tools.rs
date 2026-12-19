@@ -1,6 +1,10 @@
 use super::*;
 use crate::wallet_network;
 
+/// Most of a seller's answer this server reads. A 402 challenge is a small
+/// JSON document and a served body is shown truncated, so nothing needs more.
+const MAX_SELLER_BODY_BYTES: usize = 1024 * 1024;
+
 #[tool_router(router = x402_tools_router, vis = "pub(crate)")]
 impl PsyWalletServer {
     #[tool(
@@ -32,25 +36,52 @@ impl PsyWalletServer {
         if let Err(e) = guard_outbound_url(&a.url) {
             return err_json(e, json!({ "gate": "url" }));
         }
-        let client = match reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build() {
+        // Parse once: the allowlist check and both requests use this value, so
+        // the host that is authorized is the host that is contacted.
+        let url: reqwest::Url = match a.url.parse() {
+            Ok(url) => url,
+            Err(e) => return err_json(format!("bad URL {}: {e}", a.url), json!({ "gate": "url" })),
+        };
+        // The shared client: no redirects, and a bound on the connection and
+        // on the whole exchange, so a seller cannot hold the call open.
+        let client = match crate::services_http::client() {
             Ok(c) => c,
             Err(e) => return err_json(format!("http client: {e}"), json!({ "gate": "fetch" })),
         };
 
-        let first = match client.get(&a.url).send().await {
+        // A receipt from an earlier paid call: present it and never pay again.
+        if let Some(receipt) = a.x_payment.as_deref() {
+            if let Err(e) = crate::x402::PaymentPayload::from_header(receipt) {
+                return err_json(format!("x_payment is not a payment receipt: {e:#}"), json!({ "gate": "args", "paid": false }));
+            }
+            return match client.get(url.clone()).header("X-PAYMENT", receipt).send().await {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    let settled = r.headers().get("x-payment-response").and_then(|v| v.to_str().ok()).map(String::from);
+                    let body = crate::services_http::read_text_prefix(r, MAX_SELLER_BODY_BYTES).await;
+                    receipt_retry_response(status, &body, settled, receipt)
+                }
+                Err(e) => err_json(
+                    format!("could not reach {}: {e}. No new payment was made; the receipt is still usable.", a.url),
+                    json!({ "gate": "fetch", "paid": false, "xPayment": receipt }),
+                ),
+            };
+        }
+
+        let first = match client.get(url.clone()).send().await {
             Ok(r) => r,
             Err(e) => return err_json(format!("could not reach {}: {e}", a.url), json!({ "gate": "fetch" })),
         };
         if first.status() != reqwest::StatusCode::PAYMENT_REQUIRED {
             let status = first.status().as_u16();
-            let body = first.text().await.unwrap_or_default();
+            let body = crate::services_http::read_text_prefix(first, MAX_SELLER_BODY_BYTES).await;
             return ok_json(json!({
                 "status": "ok", "paid": false, "httpStatus": status,
                 "body": truncate(&body), "note": "No payment was requested.",
             }));
         }
 
-        let challenge_raw = first.text().await.unwrap_or_default();
+        let challenge_raw = crate::services_http::read_text_prefix(first, MAX_SELLER_BODY_BYTES).await;
         let challenge: crate::x402::PaymentRequired = match serde_json::from_str(&challenge_raw) {
             Ok(c) => c,
             Err(e) => {
@@ -114,7 +145,7 @@ impl PsyWalletServer {
         // id its challenge demands payment to, and the host that demanded it.
         // Both come from THIS response, so either one identifies this seller.
         let auth = match self
-            .authorize_wallet_aliases(&network, &a.session, &[&recipient.to_string(), &a.url], charge, "x402_fetch")
+            .authorize_wallet_aliases(&network, &a.session, &[&recipient.to_string(), url.as_str()], charge, "x402_fetch")
             .await
         {
             Ok(auth) => auth,
@@ -132,8 +163,9 @@ impl PsyWalletServer {
         let tx_hash = match transfer {
             Ok(h) => h,
             Err(e) => {
-                self.policy.lock().unwrap().refund(&auth, charge);
-                return err_json(format!("payment failed: {e:#}"), json!({ "gate": "execute" }));
+                return crate::claims_tools::spend_failure(
+                    "payment", &e, &mut self.policy.lock().unwrap(), [(&auth, charge)], json!({ "paid": false }),
+                )
             }
         };
         let payer = state.wallet.current_user(&network).await.map(|u| u.user_id).unwrap_or(0);
@@ -160,28 +192,24 @@ impl PsyWalletServer {
 
         // Paid but not yet served: report the receipt either way so the caller
         // can retry by hand rather than pay twice.
-        let retry = client.get(&a.url).header("X-PAYMENT", &header).send().await;
+        let retry = client.get(url.clone()).header("X-PAYMENT", &header).send().await;
         match retry {
             Ok(r) => {
                 let status = r.status().as_u16();
                 let settled = r.headers().get("x-payment-response").and_then(|v| v.to_str().ok()).map(String::from);
-                let body = r.text().await.unwrap_or_default();
-                ok_json(json!({
-                    "status": "ok", "paid": true, "httpStatus": status,
-                    "amount": amount, "toUserId": recipient, "token": token,
-                    "txHash": tx_hash, "paymentResponse": settled,
-                    "body": truncate(&body),
-                }))
+                let body = crate::services_http::read_text_prefix(r, MAX_SELLER_BODY_BYTES).await;
+                paid_response(status, &body, settled, &header,
+                    json!({ "amount": amount, "toUserId": recipient, "token": token, "txHash": tx_hash }))
             }
             Err(e) => err_json(
-                format!("paid {amount} (tx {tx_hash}) but the retry failed: {e}. Retry with the X-PAYMENT header below — do not pay again."),
+                format!("paid {amount} (tx {tx_hash}) but the retry failed: {e}. Call x402_fetch again with x_payment set to the xPayment value below — do not pay again."),
                 json!({ "gate": "retry", "paid": true, "txHash": tx_hash, "xPayment": header }),
             ),
         }
     }
 
     #[tool(
-        description = "Verify an X-PAYMENT header someone sent you, for an agent that SELLS access. Checks the claimed payment against the chain via psy-services — that it exists, went to you, and covers the price — so a resource server can settle without running a prover."
+        description = "Verify an X-PAYMENT header someone sent you, for an agent that SELLS access. Checks the claimed payment against the chain via psy-services — that it exists, went to you, is in the asset you price in (`expectedAsset`, required) and covers the price (`expectedAmount`, required) — so a resource server can settle without running a prover."
     )]
     async fn x402_verify(&self, Parameters(a): Parameters<X402VerifyArgs>) -> Result<CallToolResult, McpError> {
         let state = &self.state;
@@ -204,22 +232,16 @@ impl PsyWalletServer {
                 )
             }
         };
-        if proof.recipient_user_id != me {
+        let Some(contract) = expected_asset_contract(&a.expected_asset) else {
             return err_json(
-                format!(
-                    "this payment was made to Psy-{:08}, not to this wallet (Psy-{:08})",
-                    proof.recipient_user_id, me
-                ),
-                json!({ "gate": "recipient", "valid": false }),
+                format!("unknown expectedAsset `{}` (use PSY, USDT or a token contract id)", a.expected_asset),
+                json!({ "gate": "args", "valid": false }),
             );
-        }
-        if let Some(price) = a.expected_amount_nano {
-            if proof.amount_nano < price {
-                return err_json(
-                    format!("paid {} but the resource costs {price}", proof.amount_nano),
-                    json!({ "gate": "amount", "valid": false, "paid": proof.amount_nano, "required": price }),
-                );
-            }
+        };
+        let price = a.expected_amount_nano;
+        if let Err((gate, reason)) = check_payment_claim(proof, me, price, contract) {
+            return err_json(reason, json!({ "gate": gate, "valid": false, "paid": proof.amount_nano, "required": price,
+                "paidContractId": proof.contract_id, "requiredContractId": contract }));
         }
 
         // The claim is only worth what the chain says: look the payer's activity
@@ -268,14 +290,7 @@ impl PsyWalletServer {
             let field_match = items
                 .iter()
                 .find(|it| {
-                    it.get("recipient_user_id").and_then(|r| r.as_u64()) == Some(proof.recipient_user_id)
-                        && it.get("sender_user_id").and_then(|r| r.as_u64()) == Some(proof.payer_user_id)
-                        && it
-                            .get("amount")
-                            .and_then(|a2| a2.as_str())
-                            .and_then(|s2| s2.parse::<u64>().ok())
-                            .map(|v| v >= proof.amount_nano)
-                            .unwrap_or(false)
+                    settled_row_pays(it, proof, contract)
                         && check_payment_age(it.get("checkpoint_id").and_then(|c| c.as_u64()), latest, max_age).is_ok()
                 })
                 .cloned();
@@ -288,11 +303,10 @@ impl PsyWalletServer {
         match matched.as_ref() {
             Some(it) => {
                 let onchain_amount = it.get("amount").and_then(|a2| a2.as_str()).and_then(|s| s.parse::<u64>().ok());
-                let onchain_recipient = it.get("recipient_user_id").and_then(|r| r.as_u64());
                 // Trust the chain over the header: a payload can claim anything.
-                if onchain_recipient != Some(proof.recipient_user_id) || onchain_amount.map(|v| v < proof.amount_nano).unwrap_or(true) {
+                if !settled_row_pays(it, proof, contract) {
                     return err_json(
-                        "the transaction exists but does not match the claimed recipient/amount".to_string(),
+                        "the transaction exists but does not match the claimed payer, recipient, asset or amount".to_string(),
                         json!({ "gate": "mismatch", "valid": false, "onchain": it }),
                     );
                 }
@@ -356,6 +370,7 @@ impl PsyWalletServer {
                     "txHash": proof.tx_hash, "payerUserId": proof.payer_user_id,
                     "recipientUserId": proof.recipient_user_id,
                     "amount": onchain_amount, "checkpointId": it.get("checkpoint_id"),
+                    "contractId": contract,
                     "resource": proof.resource,
                 }))
             }
@@ -366,6 +381,115 @@ impl PsyWalletServer {
                 ),
                 json!({ "gate": "unsettled", "valid": false }),
             ),
+        }
+    }
+}
+
+/// The tool result once the payment has been made and the seller answered.
+/// Only a 2xx answer is a served resource. Any other status is an error that
+/// carries the receipt, so the caller retries with it and does not pay twice.
+fn paid_response(
+    status: u16,
+    body: &str,
+    payment_response: Option<String>,
+    x_payment: &str,
+    mut paid: serde_json::Value,
+) -> Result<CallToolResult, McpError> {
+    paid["paid"] = json!(true);
+    paid["httpStatus"] = json!(status);
+    paid["paymentResponse"] = json!(payment_response);
+    paid["body"] = json!(truncate(body));
+    if (200..300).contains(&status) {
+        return ok_json(paid);
+    }
+    paid["gate"] = json!("served");
+    paid["xPayment"] = json!(x_payment);
+    err_json(
+        format!("paid, but the seller answered HTTP {status}. Call x402_fetch again with x_payment set to the xPayment value below; do not pay again."),
+        paid,
+    )
+}
+
+/// The tool result for a request that presented an earlier receipt. Nothing
+/// is paid on this path, whatever the seller answers.
+fn receipt_retry_response(status: u16, body: &str, payment_response: Option<String>, x_payment: &str) -> Result<CallToolResult, McpError> {
+    let mut result = json!({
+        "paid": false, "receiptReused": true, "httpStatus": status,
+        "paymentResponse": payment_response, "body": truncate(body),
+    });
+    if (200..300).contains(&status) {
+        return ok_json(result);
+    }
+    result["gate"] = json!("served");
+    result["xPayment"] = json!(x_payment);
+    err_json(
+        format!("the seller answered HTTP {status} to the receipt. No new payment was made; retry later with the same receipt."),
+        result,
+    )
+}
+
+#[cfg(test)]
+mod paid_response_tests {
+    use super::*;
+
+    fn out(result: Result<CallToolResult, McpError>) -> (bool, serde_json::Value) {
+        let result = result.unwrap();
+        let body = serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        (result.is_error == Some(true), body)
+    }
+
+    fn paid() -> serde_json::Value {
+        json!({ "amount": 5, "toUserId": 9, "token": "PSY", "txHash": "aa" })
+    }
+
+    #[test]
+    fn a_served_resource_is_a_success() {
+        let (is_error, body) = out(paid_response(200, "content", Some("settled".into()), "HEADER", paid()));
+        assert!(!is_error);
+        assert_eq!(body["paid"], true);
+        assert_eq!(body["httpStatus"], 200);
+        assert_eq!(body["body"], "content");
+        assert_eq!(body["paymentResponse"], "settled");
+        assert_eq!(body["txHash"], "aa");
+    }
+
+    #[test]
+    fn a_receipt_can_be_presented_again() {
+        let args: X402FetchArgs =
+            serde_json::from_value(json!({ "session": "s", "url": "https://seller.example/r", "x_payment": "HEADER" })).unwrap();
+        assert_eq!(args.x_payment.as_deref(), Some("HEADER"));
+    }
+
+    #[test]
+    fn a_retry_with_a_receipt_pays_nothing_and_reports_what_the_seller_said() {
+        let (is_error, body) = out(receipt_retry_response(200, "content", Some("settled".into()), "HEADER"));
+        assert!(!is_error);
+        assert_eq!(body["paid"], false);
+        assert_eq!(body["receiptReused"], true);
+        assert_eq!(body["body"], "content");
+
+        let (is_error, body) = out(receipt_retry_response(402, "pay", None, "HEADER"));
+        assert!(is_error, "a seller that still wants payment did not serve the resource");
+        assert_eq!(body["gate"], "served");
+        assert_eq!(body["paid"], false);
+        assert_eq!(body["xPayment"], "HEADER");
+        assert!(body["error"].as_str().unwrap().contains("No new payment was made"), "{body}");
+    }
+
+    /// The money has moved. A seller that then answers 500, or 402 again
+    /// because its indexer has not caught up, must leave the caller able to
+    /// retry with the same receipt instead of paying a second time.
+    #[test]
+    fn a_refusal_after_payment_returns_the_receipt_to_retry_with() {
+        for status in [402u16, 404, 500, 503] {
+            let (is_error, body) = out(paid_response(status, "try later", None, "HEADER", paid()));
+            assert!(is_error, "{status} after payment is not a success");
+            assert_eq!(body["gate"], "served");
+            assert_eq!(body["paid"], true);
+            assert_eq!(body["httpStatus"], status);
+            assert_eq!(body["xPayment"], "HEADER");
+            assert_eq!(body["txHash"], "aa");
+            assert!(body["error"].as_str().unwrap().contains("do not pay again"), "{body}");
         }
     }
 }

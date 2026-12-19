@@ -286,10 +286,12 @@ struct CreateWalletArgs {
     #[serde(default)]
     #[serde(rename = "perTransaction", alias = "per_transaction_nano")]
     per_transaction_nano: Option<u64>,
+    /// Daily cap. The day is the UTC calendar day: the counter resets at 00:00 UTC.
     #[serde(default)]
     #[serde(rename = "perDay", alias = "per_day_nano")]
     per_day_nano: Option<u64>,
-    /// Rolling 30-day cap. Omit for no monthly limit.
+    /// 30-day cap over fixed windows: the counter resets every 30 days counted
+    /// from the Unix epoch, not 30 days after a payment. Omit for no monthly limit.
     #[serde(default)]
     #[serde(rename = "perMonth", alias = "per_month_nano")]
     per_month_nano: Option<u64>,
@@ -455,11 +457,12 @@ struct UpdatePolicyArgs {
     #[serde(default)]
     #[serde(rename = "perTransaction", alias = "per_transaction_nano")]
     per_transaction_nano: Option<u64>,
-    /// Omit to leave the daily cap unchanged.
+    /// Omit to leave the daily cap unchanged. The day is the UTC calendar day.
     #[serde(default)]
     #[serde(rename = "perDay", alias = "per_day_nano")]
     per_day_nano: Option<u64>,
-    /// Rolling 30-day cap. OMIT to leave it unchanged; pass `null` to remove
+    /// 30-day cap over fixed windows (resets every 30 days counted from the
+    /// Unix epoch). OMIT to leave it unchanged; pass `null` to remove
     /// it.
     #[serde(default, alias = "perMonth")]
     per_month_nano: Option<Option<u64>>,
@@ -803,7 +806,7 @@ impl PsyWalletServer {
         if dir.exists() {
             return err_json(format!("project `{}` already exists", a.name), json!({}));
         }
-        match psyup::run_psyup(&["new", &a.name], &root, &[]) {
+        match psyup::run_psyup(&["new", &a.name], &root, &[]).await {
             Ok((true, out)) => ok_json(json!({ "ok": true, "project": a.name, "path": dir.display().to_string(), "output": out })),
             Ok((false, out)) => err_json(format!("psyup new failed:\n{out}"), json!({ "output": out })),
             Err(e) => err_json(e, json!({})),
@@ -814,6 +817,9 @@ impl PsyWalletServer {
         description = "Write (or overwrite) one source file inside an existing contract project. `path` is project-relative and must stay inside the project — traversal is refused. After writing, call psyup_build to compile."
     )]
     async fn write_source(&self, Parameters(a): Parameters<WriteSourceArgs>) -> Result<CallToolResult, McpError> {
+        if let Err(e) = psyup::check_source_size(a.source.len()) {
+            return err_json(e, json!({ "gate": "args" }));
+        }
         let root = match psyup::contracts_root() {
             Ok(r) => r,
             Err(e) => return err_json(e, json!({})),
@@ -867,7 +873,7 @@ impl PsyWalletServer {
             Ok(c) => c,
             Err(e) => return err_json(e, json!({})),
         };
-        match psyup::run_psyup(&["build"], &cdir, &[]) {
+        match psyup::run_psyup(&["build"], &cdir, &[]).await {
             Ok((true, out)) => ok_json(json!({ "ok": true, "project": a.project, "output": out })),
             Ok((false, out)) => err_json(format!("build failed:\n{out}"), json!({ "output": out })),
             Err(e) => err_json(e, json!({})),
@@ -932,13 +938,19 @@ impl PsyWalletServer {
                 return err_json(e, json!({}));
             }
         };
-        match psyup::run_psyup(&["deploy"], &cdir, &[("PRIVATE_KEY", key_hex)]) {
+        match psyup::run_psyup(&["deploy"], &cdir, &[("PRIVATE_KEY", key_hex)]).await {
             Ok((true, out)) => ok_json(json!({ "ok": true, "project": a.project, "output": out })),
             Ok((false, out)) => {
                 // Nothing went on chain; give the fee back.
                 self.policy.lock().unwrap().refund(&auth, CONTRACT_POLICY_CHARGE_NANO);
                 err_json(format!("deploy failed:\n{out}"), json!({ "output": out }))
             }
+            // psyup was started and did not finish: the deploy may already be
+            // on chain, so the fee stays charged.
+            Err(e) if e.may_have_run() => err_json(
+                format!("deploy outcome unknown: {e}"),
+                json!({ "submitted": "unknown", "note": "Check whether the contract was deployed before retrying." }),
+            ),
             Err(e) => {
                 self.policy.lock().unwrap().refund(&auth, CONTRACT_POLICY_CHARGE_NANO);
                 err_json(e, json!({}))
@@ -997,10 +1009,9 @@ impl PsyWalletServer {
                 "inputs": a.inputs, "endUserLeafHash": leaf,
                 "note": "Call submitted with a real proof — watch the tx on the explorer.",
             })),
-            Err(e) => {
-                self.policy.lock().unwrap().refund(&auth, CONTRACT_POLICY_CHARGE_NANO);
-                err_json(format!("call failed: {e:#}"), json!({ "gate": "execute" }))
-            }
+            Err(e) => claims_tools::spend_failure(
+                "call", &e, &mut self.policy.lock().unwrap(), [(&auth, CONTRACT_POLICY_CHARGE_NANO)], json!({}),
+            ),
         }
     }
 
@@ -1148,23 +1159,33 @@ struct X402FetchArgs {
     /// Show what would be paid without paying.
     #[serde(default)]
     dry_run: bool,
+    /// The `xPayment` receipt from an earlier call that paid but was not
+    /// served. When given, the request is sent with it and nothing is paid.
+    #[serde(default)]
+    x_payment: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct X402VerifyArgs {
     /// Psy config network whose receiving wallet is verified.
     #[serde(default)]
     psy_network: Option<String>,
     /// The X-PAYMENT header value the caller sent.
     x_payment: String,
+    /// Asset the resource is priced in: PSY, USDT, or a token contract id.
+    /// Required. A payment in any other asset is refused.
+    #[serde(rename = "expectedAsset")]
+    expected_asset: String,
     /// How long to wait for the payment to appear in the indexer before
     /// refusing (default 90 s, max 600). Settlement precedes indexing.
     #[serde(default)]
     settlement_wait_seconds: Option<u64>,
-    /// Price of the resource; the payment must cover it.
-    #[serde(default)]
+    /// Price of the resource in base units of `expectedAsset`; the payment must
+    /// cover it. Required: a verifier that is not told the price cannot tell
+    /// a payment from a token gesture.
     #[serde(rename = "expectedAmount")]
-    expected_amount_nano: Option<u64>,
+    expected_amount_nano: u64,
     #[serde(default)]
     services_url: Option<String>,
     /// How old (in checkpoints) a settled payment may be and still count
@@ -1208,6 +1229,10 @@ struct ClaimDepositArgs {
     source_chain_index: Option<u32>,
     #[serde(default)]
     services_url: Option<String>,
+    /// Claim again a deposit whose earlier claim was submitted but never
+    /// arrived. Without it such a deposit is skipped.
+    #[serde(default)]
+    reclaim: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1398,6 +1423,42 @@ pub fn check_payment_age(paid_at: Option<u64>, latest: Option<u64>, max_age: u64
     Ok(())
 }
 
+/// The token contract a seller prices in: a known symbol, or the contract id
+/// itself for a token this server has no symbol for.
+pub fn expected_asset_contract(asset: &str) -> Option<u64> {
+    contract_for(asset).or_else(|| asset.trim().parse().ok())
+}
+
+/// What a seller can refuse from the header alone, before asking the chain:
+/// a payment to someone else, in another asset, or below the price. The error
+/// is the gate name and the reason.
+pub fn check_payment_claim(proof: &x402::PsyPaymentProof, me: u64, price: u64, contract: u64) -> Result<(), (&'static str, String)> {
+    if proof.recipient_user_id != me {
+        return Err(("recipient", format!(
+            "this payment was made to Psy-{:08}, not to this wallet (Psy-{me:08})", proof.recipient_user_id)));
+    }
+    if proof.contract_id != contract {
+        return Err(("asset", format!(
+            "paid in token contract {} but the resource is priced in token contract {contract}", proof.contract_id)));
+    }
+    if proof.amount_nano < price {
+        return Err(("amount", format!("paid {} but the resource costs {price}", proof.amount_nano)));
+    }
+    Ok(())
+}
+
+/// Whether a settled activity row is the claimed payment: same payer, same
+/// recipient, the priced asset, and at least the claimed amount. A row that
+/// lacks any of these fields does not pay.
+pub fn settled_row_pays(row: &serde_json::Value, proof: &x402::PsyPaymentProof, contract: u64) -> bool {
+    let number = |key: &str| row.get(key).and_then(|value| value.as_u64());
+    let amount = row.get("amount").and_then(|value| value.as_str()).and_then(|text| text.parse::<u64>().ok());
+    number("sender_user_id") == Some(proof.payer_user_id)
+        && number("recipient_user_id") == Some(proof.recipient_user_id)
+        && number("contract_id") == Some(contract)
+        && amount.is_some_and(|paid| paid >= proof.amount_nano)
+}
+
 /// The identity under which a settled payment is marked used, or an error when
 /// it has none.
 ///
@@ -1445,20 +1506,7 @@ pub fn guard_outbound_url(raw: &str) -> Result<(), String> {
     let mut saw_any = false;
     for addr in addrs {
         saw_any = true;
-        let bad = match addr.ip() {
-            std::net::IpAddr::V4(ip) => {
-                ip.is_loopback() || ip.is_private() || ip.is_link_local()
-                    || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast()
-                    || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64) // CGNAT 100.64/10
-            }
-            std::net::IpAddr::V6(ip) => {
-                ip.is_loopback() || ip.is_unspecified() || ip.is_multicast()
-                    || (ip.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-                    || (ip.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-                    || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_private() || v4.is_link_local())
-            }
-        };
-        if bad {
+        if is_forbidden_destination(addr.ip()) {
             return Err(format!(
                 "refusing to fetch {raw}: {host} resolves to a private/internal address ({}) — set PSY_MCP_X402_ALLOW_PRIVATE=1 only for local development",
                 addr.ip()
@@ -1471,6 +1519,55 @@ pub fn guard_outbound_url(raw: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// True when `ip` is not a public unicast address an agent-chosen URL may
+/// reach: loopback, private, link-local, reserved and similar ranges.
+///
+/// An IPv6 address that carries an IPv4 address is also judged by that IPv4
+/// address, because that is where the connection ends up.
+fn is_forbidden_destination(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => is_forbidden_ipv4(ip),
+        std::net::IpAddr::V6(ip) => {
+            let first = ip.segments()[0];
+            ip.is_loopback() || ip.is_unspecified() || ip.is_multicast()
+                || (first & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (first & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (first & 0xffc0) == 0xfec0 // site-local fec0::/10
+                || (first == 0x2001 && ip.segments()[1] == 0x0db8) // documentation 2001:db8::/32
+                || embedded_ipv4(ip).is_some_and(is_forbidden_ipv4)
+        }
+    }
+}
+
+fn is_forbidden_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_multicast() || ip.is_documentation()
+        || a == 0 // "this network" 0.0.0.0/8, including the unspecified address
+        || (a == 100 && (b & 0xc0) == 64) // shared address space (CGNAT) 100.64.0.0/10
+        || (a == 192 && b == 0 && c == 0) // IETF protocol assignments 192.0.0.0/24
+        || (a == 198 && (b & 0xfe) == 18) // benchmarking 198.18.0.0/15
+        || a >= 240 // reserved 240.0.0.0/4, including broadcast
+}
+
+/// The IPv4 address carried inside an IPv6 address, if it has one.
+fn embedded_ipv4(ip: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = ip.segments();
+    let from_words = |high: u16, low: u16| std::net::Ipv4Addr::from((u32::from(high) << 16) | u32::from(low));
+    // IPv4-mapped ::ffff:a.b.c.d and IPv4-compatible ::a.b.c.d.
+    if s[..5] == [0; 5] && (s[5] == 0xffff || s[5] == 0) {
+        return Some(from_words(s[6], s[7]));
+    }
+    // NAT64 well-known prefix 64:ff9b::/96.
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+        return Some(from_words(s[6], s[7]));
+    }
+    // 6to4 2002::/16: the IPv4 address follows the prefix.
+    if s[0] == 0x2002 {
+        return Some(from_words(s[1], s[2]));
+    }
+    None
 }
 
 fn truncate(body: &str) -> String {
@@ -1496,7 +1593,8 @@ enum DepositMaterial {
         note: crate::wallet::DepositNote,
         proof: serde_json::Value,
     },
-    AlreadyClaimed {
+    /// A claim was submitted for this deposit earlier. Not proof of a claim.
+    ClaimSubmitted {
         note: crate::wallet::DepositNote,
     },
 }
@@ -1540,6 +1638,21 @@ async fn confirm_deposit_index(
     Ok(())
 }
 
+/// The bridge's `provedDepositCount()`. A failed read is an error of its own:
+/// reporting it as zero would tell the caller the deposit is still being
+/// proved when nothing is known about it.
+async fn read_proved_deposit_count(
+    l1: &crate::l1::L1Client,
+    bridge: alloy_primitives::Address,
+) -> Result<u64, (String, serde_json::Value)> {
+    l1.call_u64(bridge, "provedDepositCount()").await.map_err(|e| {
+        (
+            format!("could not read the bridge's proved deposit count from L1: {e:#}; retry shortly"),
+            json!({ "gate": "l1" }),
+        )
+    })
+}
+
 /// Load a persisted deposit note and its services merkle proof, or explain
 /// why it is not claimable yet. Shared by `claim_deposit` and `claim_batch`.
 async fn load_claimable_deposit(
@@ -1549,6 +1662,7 @@ async fn load_claimable_deposit(
     deposit_index: Option<u64>,
     source_chain_index: Option<u32>,
     services_url: Option<&str>,
+    reclaim: bool,
 ) -> Result<DepositMaterial, (String, serde_json::Value)> {
     let dir = crate::keystore::keystore_dir();
     let path = match backup_path {
@@ -1585,8 +1699,8 @@ async fn load_claimable_deposit(
         None => note.network = Some(network.to_string()),
         _ => {}
     }
-    if note.claimed {
-        return Ok(DepositMaterial::AlreadyClaimed { note });
+    if note.skip_claim(reclaim) {
+        return Ok(DepositMaterial::ClaimSubmitted { note });
     }
 
     let network_id = NetworkId::new(network).map_err(|e| (format!("{e:#}"), json!({ "gate": "network" })))?;
@@ -1612,10 +1726,7 @@ async fn load_claimable_deposit(
     if !note.index_confirmed {
         confirm_deposit_index(&l1, bridge, &mut note, &dir).await?;
     }
-    let proved = l1
-        .call_u64(bridge, "provedDepositCount()")
-        .await
-        .unwrap_or(0);
+    let proved = read_proved_deposit_count(&l1, bridge).await?;
     if proved <= note.expected_deposit_index {
         return Err((
             format!(
@@ -1754,7 +1865,7 @@ impl PsyWalletServer {
             }
         } else { None };
         if matches!(requested_name.as_str(), "issue_session" | "select_wallet" | "update_policy" | "resume_policy") {
-            let details = json!(args);
+            let mut details = json!(args);
             let validated = match requested_name.as_str() {
                 "issue_session" => validate_arguments::<IssueSessionArgs>(details.clone()),
                 "select_wallet" => validate_arguments::<SelectWalletArgs>(details.clone()),
@@ -1782,6 +1893,24 @@ impl PsyWalletServer {
                 };
                 if requested_name == "issue_session" && (!policy.active || details["ttl_minutes"].as_u64() == Some(0)) {
                     return err_json("session requires an active policy and positive TTL", json!({"gate":"policy","submitted":false}));
+                }
+                if requested_name == "update_policy" {
+                    // Tell the owner what the edit loosens before asking: the raw
+                    // arguments alone do not show it (a null there removes a cap).
+                    let edit = match serde_json::from_value::<UpdatePolicyArgs>(details.clone()) {
+                        Ok(edit) => edit,
+                        Err(e) => return err_json(e, json!({"gate": "args", "submitted": false})),
+                    };
+                    let widens = self.policy.lock().unwrap().update_widens(
+                        &edit.policy_id, edit.per_transaction_nano, edit.per_day_nano, edit.per_month_nano,
+                        edit.total_budget_nano, &edit.allowed_recipients, &edit.allowed_methods.clone().unwrap_or_default(),
+                    );
+                    let widens = match widens {
+                        Ok(widens) => widens,
+                        Err(e) => return err_json(format!("{e:#}"), json!({"gate": "args", "submitted": false})),
+                    };
+                    details["effect"] = json!(owner_approval::policy_update_effect(
+                        widens.as_deref(), edit.remove_limits.as_deref().unwrap_or_default()));
                 }
             }
             if let Err(reason) = owner_approval::confirm(&requested_name, &details).await {
@@ -1909,6 +2038,9 @@ impl PsyWalletServer {
             }
             if let Some(policy_id) = &policy_id {
                 summary["policyId"] = json!(policy_id);
+            }
+            if let Some(effect) = owner_approval::spend_summary(&charges) {
+                summary["effect"] = json!(effect);
             }
             if let Some(source) = arguments.get("private_key_env") {
                 summary["private_key_env"] = source.clone();
@@ -2320,7 +2452,7 @@ mod router_tests {
 
 #[cfg(test)]
 mod url_guard_tests {
-    use super::{guard_outbound_url, resolve_agent_url};
+    use super::{guard_outbound_url, is_forbidden_destination, resolve_agent_url};
 
     // The SSRF guard existed and was applied at exactly ONE of seven
     // agent-supplied URL arguments. The other six let the agent choose the
@@ -2388,11 +2520,165 @@ mod url_guard_tests {
         assert!(resolve_agent_url(Some("not a url"), default_url).is_err());
         assert!(resolve_agent_url(Some(""), default_url).is_err());
     }
+
+    #[test]
+    fn non_public_addresses_are_forbidden_destinations() {
+        for ip in [
+            // IPv4: loopback, private, link-local, "this network", shared
+            // address space, protocol assignments, benchmarking,
+            // documentation, multicast, reserved, broadcast.
+            "127.0.0.1", "127.255.255.254", "10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1",
+            "169.254.169.254", "0.0.0.0", "0.1.2.3", "100.64.0.1", "100.127.255.255", "192.0.0.1",
+            "198.18.0.1", "198.19.255.255", "192.0.2.1", "198.51.100.1", "203.0.113.1", "224.0.0.1",
+            "239.255.255.255", "240.0.0.1", "255.255.255.255",
+            // IPv6: loopback, unspecified, multicast, unique local,
+            // link-local, site-local, documentation.
+            "::1", "::", "ff02::1", "fc00::1", "fd12:3456::1", "fe80::1", "fec0::1", "2001:db8::1",
+            // IPv4 carried inside IPv6: mapped, compatible, NAT64, 6to4.
+            "::ffff:0.0.0.0", "::ffff:100.64.0.1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254",
+            "::ffff:198.18.0.1", "::ffff:240.0.0.1", "::127.0.0.1", "::10.0.0.1", "64:ff9b::7f00:1",
+            "64:ff9b::a00:1", "2002:7f00:1::", "2002:a00:1::1", "2002:c0a8:101::",
+        ] {
+            let parsed: std::net::IpAddr = ip.parse().unwrap_or_else(|e| panic!("{ip}: {e}"));
+            assert!(is_forbidden_destination(parsed), "{ip} must be refused");
+        }
+    }
+
+    #[test]
+    fn public_addresses_are_allowed_destinations() {
+        for ip in [
+            "1.1.1.1", "8.8.8.8", "100.63.255.255", "100.128.0.1", "172.32.0.1", "198.17.255.255", "198.20.0.1",
+            "223.255.255.255", "2606:4700:4700::1111", "2001:4860:4860::8888",
+            // A public IPv4 address stays public in its IPv6 forms.
+            "::ffff:1.1.1.1", "64:ff9b::808:808", "2002:808:808::1",
+        ] {
+            let parsed: std::net::IpAddr = ip.parse().unwrap_or_else(|e| panic!("{ip}: {e}"));
+            assert!(!is_forbidden_destination(parsed), "{ip} must be allowed");
+        }
+    }
+
+    #[test]
+    fn a_mapped_unspecified_address_in_a_url_is_refused() {
+        // `::ffff:0.0.0.0` reaches the local host on Linux.
+        for u in ["http://[::ffff:0.0.0.0]:8080/", "http://[::ffff:100.64.0.1]/", "http://0.1.2.3/", "http://[64:ff9b::7f00:1]/"] {
+            assert!(guard_outbound_url(u).is_err(), "{u}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proved_count_tests {
+    use super::read_proved_deposit_count;
+    use crate::l1::tests::{rpc_err, rpc_ok, spawn_json_rpc_fixture};
+    use crate::l1::L1Client;
+
+    fn bridge() -> alloy_primitives::Address {
+        "0x00000000000000000000000000000000000000b2".parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_proved_count_is_read_from_the_bridge() {
+        let (url, _) = spawn_json_rpc_fixture(|_| rpc_ok(serde_json::json!(format!("0x{:064x}", 7))));
+        assert_eq!(read_proved_deposit_count(&L1Client::read_only(url), bridge()).await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_is_reported_as_a_failed_read_not_as_zero_proved() {
+        let failing: [fn() -> serde_json::Value; 2] =
+            [|| rpc_err("header not found"), || rpc_ok(serde_json::json!("0x"))];
+        for answer in failing {
+            let (url, _) = spawn_json_rpc_fixture(move |_| answer());
+            let (message, extra) = read_proved_deposit_count(&L1Client::read_only(url), bridge())
+                .await
+                .expect_err("a failed read must not read as a count");
+            assert!(message.contains("could not read"), "{message}");
+            assert!(!message.contains("relayer"), "a read failure says nothing about the relayer: {message}");
+            assert_eq!(extra["gate"], "l1");
+        }
+    }
 }
 
 #[cfg(test)]
 mod x402_verify_gate_tests {
-    use super::{check_payment_age, payment_consume_key};
+    use super::{check_payment_age, check_payment_claim, payment_consume_key, settled_row_pays, validate_arguments, X402VerifyArgs};
+    use crate::x402::PsyPaymentProof;
+    use serde_json::json;
+
+    fn claim(amount: u64, contract: u64) -> PsyPaymentProof {
+        PsyPaymentProof { tx_hash: "aa".into(), payer_user_id: 7, recipient_user_id: 9, amount_nano: amount, contract_id: contract, resource: None }
+    }
+
+    fn row(contract: u64, amount: &str) -> serde_json::Value {
+        json!({"kind": "public_transfer", "sender_user_id": 7, "recipient_user_id": 9, "contract_id": contract,
+            "amount": amount, "checkpoint_id": 100, "tx_hash": "bb"})
+    }
+
+    #[test]
+    fn the_seller_must_state_a_price_and_its_asset() {
+        assert!(validate_arguments::<X402VerifyArgs>(json!({"x_payment": "x", "expectedAmount": 5, "expectedAsset": "PSY"})).is_ok());
+        let missing = validate_arguments::<X402VerifyArgs>(json!({"x_payment": "x", "expectedAsset": "PSY"})).unwrap_err().to_string();
+        assert!(missing.contains("expectedAmount"), "{missing}");
+        let missing = validate_arguments::<X402VerifyArgs>(json!({"x_payment": "x", "expectedAmount": 5})).unwrap_err().to_string();
+        assert!(missing.contains("expectedAsset"), "{missing}");
+    }
+
+    #[test]
+    fn the_priced_asset_is_a_known_symbol_or_a_contract_id() {
+        use super::{expected_asset_contract, CONTRACT_PSY, CONTRACT_USDT};
+        assert_eq!(expected_asset_contract("PSY"), Some(CONTRACT_PSY));
+        assert_eq!(expected_asset_contract("usdt"), Some(CONTRACT_USDT));
+        assert_eq!(expected_asset_contract("USDT_P"), Some(CONTRACT_USDT));
+        assert_eq!(expected_asset_contract("17"), Some(17));
+        assert_eq!(expected_asset_contract("DOGE"), None);
+        assert_eq!(expected_asset_contract(""), None);
+    }
+
+    #[test]
+    fn a_misspelled_price_is_refused_not_ignored() {
+        // `expected_amount` used to be dropped silently, which left the price
+        // unchecked and accepted any amount.
+        for wrong in ["expected_amount", "expectedAmountNano", "price"] {
+            let args = json!({"x_payment": "x", "expectedAmount": 5, "expectedAsset": "PSY", wrong: 5});
+            assert!(validate_arguments::<X402VerifyArgs>(args).is_err(), "{wrong} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_claim_in_another_asset_is_refused() {
+        let (gate, reason) = check_payment_claim(&claim(1_000_000_000, 1), 9, 1_000_000_000, 0).unwrap_err();
+        assert_eq!(gate, "asset");
+        assert!(reason.contains("contract 1") && reason.contains("contract 0"), "{reason}");
+        assert!(check_payment_claim(&claim(1_000_000_000, 0), 9, 1_000_000_000, 0).is_ok());
+    }
+
+    #[test]
+    fn a_claim_to_another_wallet_or_below_the_price_is_refused() {
+        assert_eq!(check_payment_claim(&claim(5, 0), 8, 5, 0).unwrap_err().0, "recipient");
+        assert_eq!(check_payment_claim(&claim(4, 0), 9, 5, 0).unwrap_err().0, "amount");
+    }
+
+    #[test]
+    fn a_settled_row_in_another_asset_does_not_pay() {
+        // 1,000,000 base units of a 6-decimal token is not 1,000,000 Nano PSY.
+        assert!(settled_row_pays(&row(0, "1000000"), &claim(1_000_000, 0), 0));
+        assert!(!settled_row_pays(&row(1, "1000000"), &claim(1_000_000, 0), 0));
+    }
+
+    #[test]
+    fn a_settled_row_must_carry_every_matched_field() {
+        let paid = claim(10, 0);
+        assert!(settled_row_pays(&row(0, "10"), &paid, 0));
+        assert!(settled_row_pays(&row(0, "11"), &paid, 0), "overpaying still pays");
+        assert!(!settled_row_pays(&row(0, "9"), &paid, 0));
+        for missing in ["contract_id", "amount", "sender_user_id", "recipient_user_id"] {
+            let mut incomplete = row(0, "10");
+            incomplete.as_object_mut().unwrap().remove(missing);
+            assert!(!settled_row_pays(&incomplete, &paid, 0), "a row without {missing} must not pay");
+        }
+        let mut other_payer = row(0, "10");
+        other_payer["sender_user_id"] = json!(8);
+        assert!(!settled_row_pays(&other_payer, &paid, 0));
+    }
 
     // Both of these gates were written as `if let ... { check }` with NO else,
     // so the check was SKIPPED whenever its input was missing — the classic

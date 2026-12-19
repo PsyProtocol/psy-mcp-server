@@ -274,13 +274,24 @@ test("wallet policies persist across clients and sessions require host approval"
     assert.equal(drained.claimed,1);
     assert.equal(drained.claimedNano,note.amount);
     assert.deepEqual(drained.failed[0].nullifier,bad.nullifier);
+    assert.equal(drained.status,"ok");
+    await writeFile(join(dir,"inbox.json"),JSON.stringify([{event_id:"0",wrapped_note:bad}]));
+    const emptyDrain = await one("prepare_private_claim",{...id,token:"USDT"});
+    const failedDrain = await clients[0].callTool({name:"execute_private_claim",arguments:{confirmation_token:emptyDrain.confirmation_token}});
+    assert.equal(failedDrain.isError,true);
+    const nothing = JSON.parse(failedDrain.content[0].text);
+    assert.equal(nothing.status,"error",JSON.stringify(nothing));
+    assert.equal(nothing.submitted,null);
+    assert.equal(nothing.claimed,0);
+    assert.deepEqual(nothing.failed[0].nullifier,bad.nullifier);
+    assert.equal((await one("get_spend_log",{...id,limit:1})).entries[0].outcome,"unknown");
     const previous = (await one("get_blocked", {})).retained;
     for (let i = 0; i < 101; i++) await one("prepare_transfer", payment);
     const bounded = await one("get_blocked", { limit: 100 });
     assert.equal(bounded.retained, 100);
     assert.equal(bounded.dropped, previous + 1);
     assert.ok(bounded.entries.every(e => e.policyId === "-" && e.reason === "Invalid or expired session"));
-    assert.equal((await one("get_spend_log", id)).retained, 8);
+    assert.equal((await one("get_spend_log", id)).retained, 9);
     assert.equal((await one("check_budget", { session: token })).status, "error");
     const invoke = { ...id, contract_id: 17, method_name: "set_value", inputs: ["18446744069414584320", 3] };
     assert.equal((await one("prepare_call_contract", invoke)).status, "error");
@@ -362,10 +373,29 @@ test("wallet policies persist across clients and sessions require host approval"
     const paid = await one("execute_x402_fetch",{confirmation_token:retryQuote.confirmation_token});
     assert.equal(paid.body,"unlocked");
     assert.equal(JSON.parse(Buffer.from(paid.xPayment,"base64")).payload.amount,9);
-    const verify = {x_payment:JSON.stringify({x402Version:1,scheme:"exact",network:"localhost",
-      payload:{txHash:"row-hash",payerUserId:7,recipientUserId:42,amount:9,contractId:0}}),expectedAmount:9,settlement_wait_seconds:0};
-    assert.equal((await one("x402_verify",verify)).valid,true);
-    assert.equal((await two("x402_verify",verify)).gate,"replay");
+    const receipt402 = contractId => JSON.stringify({x402Version:1,scheme:"exact",network:"localhost",
+      payload:{txHash:"row-hash",payerUserId:7,recipientUserId:42,amount:9,contractId}});
+    const verify = {x_payment:receipt402(0),expectedAmount:9,expectedAsset:"PSY",settlement_wait_seconds:0};
+    // A PSY payment must not settle a USDT price, whichever contract the presenter's header names.
+    assert.equal((await one("x402_verify",{...verify,expectedAsset:"USDT"})).gate,"asset");
+    assert.equal((await one("x402_verify",{...verify,expectedAsset:4})).gate,"asset");
+    assert.equal((await one("x402_verify",{...verify,expectedAsset:"usdt_p",x_payment:receipt402(4)})).gate,"unsettled");
+    assert.equal((await one("x402_verify",{...verify,expectedAsset:"DOGE"})).gate,"asset");
+    assert.equal((await one("x402_verify",{...verify,expectedAmount:10})).gate,"amount");
+    const invalid = async args => {
+      const r = await clients[0].callTool({name:"x402_verify",arguments:args});
+      assert.equal(r.isError,true,JSON.stringify(args));
+      assert.match(r.content[0].text,/validation/i);
+    };
+    const { expectedAmount, expectedAsset, ...bare } = verify;
+    await invalid({...bare,expectedAsset});
+    await invalid({...bare,expectedAmount});
+    await invalid({...verify,expectedAmount:0});
+    await invalid({...verify,expected_amount:9});
+    const verified = await one("x402_verify",verify);
+    assert.equal(verified.valid,true,JSON.stringify(verified));
+    assert.equal(verified.contractId,0);
+    assert.equal((await two("x402_verify",{...verify,expectedAsset:0})).gate,"replay");
     await one("authorize_auto_session",{...auth,operations:["x402_fetch"]});
     assert.equal((await one("auto_x402_fetch",{url:fetchArgs.url,maxAmount:9})).paid,true);
     assert.equal((await one("auto_session_status",{})).spent,9);
@@ -410,6 +440,11 @@ test("wallet policies persist across clients and sessions require host approval"
     assert.equal(restored.name,"Restored");
     const envLoad = await one("prepare_create_wallet",{mode:"load",private_key_env:"PSY_MCP_WALLET_KEY",fingerprint:fp});
     assert.equal((await one("execute_create_wallet",{confirmation_token:envLoad.confirmation_token})).fingerprint,fp);
+    const methodsBefore = (await two("describe_policy",id)).policy.allowedMethods;
+    assert.deepEqual((await two("update_policy",{...id,perDay:2000000000})).policy.allowedMethods,methodsBefore);
+    assert.equal((await one("prepare_claim_all",{...id,sender_user_ids:[12]})).status,"prepared");
+    assert.deepEqual((await two("update_policy",{...id,allowed_methods:[]})).policy.allowedMethods,[]);
+    assert.match((await one("prepare_claim_all",{...id,sender_user_ids:[12]})).error,/Policy does not allow claim/);
     await Promise.all(clients.splice(0).map(c => c.close()));
     const restarted = await start();
     assert.equal((await restarted("describe_policy", id)).policy.perDay, 2000000000);

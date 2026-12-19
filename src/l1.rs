@@ -24,19 +24,37 @@ const DEPOSIT_SELECTOR: [u8; 4] = [0x7d, 0xcc, 0x9f, 0x07];
 pub struct L1Client {
     signer: PrivateKeySigner,
     pub rpc_url: String,
+    /// The chain id the configuration names for `rpc_url`. Only a client
+    /// that has one may sign.
+    expected_chain_id: Option<u64>,
 }
 
-async fn rpc(url: &str, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+/// Largest JSON-RPC response accepted from an L1 node. The calls made here
+/// return a word, a fee history or one receipt.
+const MAX_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// POST one JSON-RPC request and return the decoded reply, error object or
+/// not. The shared client bounds the wait and follows no redirect.
+async fn post_json_rpc(url: &str, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
     let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    let resp: serde_json::Value = reqwest::Client::new()
+    let response = crate::services_http::client()?
         .post(url)
         .json(&body)
         .send()
         .await
-        .with_context(|| format!("L1 rpc {url} unreachable"))?
-        .json()
+        .with_context(|| format!("L1 rpc {url} unreachable"))?;
+    anyhow::ensure!(
+        !response.status().is_redirection(),
+        "L1 rpc {url} answered HTTP {} (a redirect); configure the final RPC URL directly",
+        response.status().as_u16()
+    );
+    crate::services_http::read_json_capped(response, MAX_RPC_RESPONSE_BYTES)
         .await
-        .context("L1 rpc returned non-JSON")?;
+        .context("L1 rpc returned no usable JSON")
+}
+
+async fn rpc(url: &str, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    let resp = post_json_rpc(url, method, params).await?;
     if let Some(err) = resp.get("error") {
         bail!("{method}: {err}");
     }
@@ -73,14 +91,9 @@ enum RpcOutcome {
 }
 
 async fn rpc_call(url: &str, method: &str, params: serde_json::Value) -> RpcOutcome {
-    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    let resp = match reqwest::Client::new().post(url).json(&body).send().await {
+    let resp = match post_json_rpc(url, method, params).await {
         Ok(resp) => resp,
-        Err(e) => return RpcOutcome::Unreachable(anyhow!(e).context(format!("L1 rpc {method} unreachable"))),
-    };
-    let resp: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(e) => return RpcOutcome::Unreachable(anyhow!(e).context("L1 rpc returned non-JSON")),
+        Err(e) => return RpcOutcome::Unreachable(e),
     };
     if let Some(err) = resp.get("error") {
         return RpcOutcome::Rejected(err.to_string());
@@ -91,9 +104,28 @@ async fn rpc_call(url: &str, method: &str, params: serde_json::Value) -> RpcOutc
     }
 }
 
+/// A JSON-RPC quantity (`0x` + hex digits) that fits in a u64.
 fn hex_u64(v: &serde_json::Value) -> Result<u64> {
-    let s = v.as_str().ok_or_else(|| anyhow!("expected hex string"))?;
-    Ok(u64::from_str_radix(s.trim_start_matches("0x"), 16)?)
+    let s = v.as_str().ok_or_else(|| anyhow!("expected a hex quantity, got {v}"))?;
+    let digits = s.strip_prefix("0x").ok_or_else(|| anyhow!("quantity `{s}` is not 0x-prefixed"))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("quantity `{s}` is not hex");
+    }
+    u64::from_str_radix(digits, 16).map_err(|e| anyhow!("quantity `{s}` does not fit in 64 bits: {e}"))
+}
+
+/// The chain id to sign for: the configured one, and only when the RPC
+/// serves that chain. A transaction signed for whatever chain the RPC
+/// reports would move funds on a chain the configuration never named.
+fn signing_chain_id(configured: Option<u64>, rpc_chain_id: u64) -> Result<u64> {
+    match configured {
+        Some(expected) if expected == rpc_chain_id => Ok(expected),
+        Some(expected) => bail!(
+            "L1 rpc serves chain id {rpc_chain_id} but the config says chain id {expected} — \
+             refusing to sign for the wrong chain; nothing was sent"
+        ),
+        None => bail!("this L1 client is read-only (it has no configured chain id) and cannot sign"),
+    }
 }
 
 fn abi_word_addr(addr: Address) -> [u8; 32] {
@@ -111,10 +143,16 @@ impl L1Client {
     /// had long proved the deposit (live-verified 2026-08-17, idx53: ~40 min
     /// of misleading polls, instant claim once the key was present).
     pub fn read_only(rpc_url: String) -> Self {
-        Self { signer: PrivateKeySigner::from_bytes(&[1u8; 32].into()).expect("constant key"), rpc_url }
+        Self {
+            signer: PrivateKeySigner::from_bytes(&[1u8; 32].into()).expect("constant key"),
+            rpc_url,
+            expected_chain_id: None,
+        }
     }
 
-    pub fn from_env(rpc_url: String) -> Result<Self> {
+    /// The signing client for the chain the configuration calls
+    /// `expected_chain_id`; it refuses to sign when `rpc_url` serves another.
+    pub fn from_env(rpc_url: String, expected_chain_id: u64) -> Result<Self> {
         let key = std::env::var("PSY_MCP_L1_KEY").map_err(|_| {
             anyhow!(
                 "no L1 signer: set PSY_MCP_L1_KEY (an Ethereum private key holding gas + tokens) \
@@ -124,7 +162,7 @@ impl L1Client {
         })?;
         let signer: PrivateKeySigner =
             key.trim().parse().context("PSY_MCP_L1_KEY is not a valid private key")?;
-        Ok(Self { signer, rpc_url })
+        Ok(Self { signer, rpc_url, expected_chain_id: Some(expected_chain_id) })
     }
 
     pub fn address(&self) -> Address {
@@ -133,6 +171,11 @@ impl L1Client {
 
     pub async fn chain_id(&self) -> Result<u64> {
         hex_u64(&rpc(&self.rpc_url, "eth_chainId", serde_json::json!([])).await?)
+    }
+
+    /// The configured chain id, after checking that the RPC serves it.
+    pub async fn verify_chain(&self) -> Result<u64> {
+        signing_chain_id(self.expected_chain_id, self.chain_id().await?)
     }
 
     /// ERC20 `allowance(owner, spender)`.
@@ -146,8 +189,7 @@ impl L1Client {
             serde_json::json!([{ "to": format!("{token}"), "data": format!("0x{}", hex::encode(data)) }, "latest"]),
         )
         .await?;
-        let s = out.as_str().unwrap_or("0x0");
-        Ok(U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(U256::ZERO))
+        decode_uint_word(&out)
     }
 
     /// ERC20 `balanceOf(us)`.
@@ -160,8 +202,7 @@ impl L1Client {
             serde_json::json!([{ "to": format!("{token}"), "data": format!("0x{}", hex::encode(data)) }, "latest"]),
         )
         .await?;
-        let s = out.as_str().unwrap_or("0x0");
-        Ok(U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(U256::ZERO))
+        decode_uint_word(&out)
     }
 
     /// A contract view returning one uint (e.g. `pendingDepositCount()`).
@@ -173,7 +214,8 @@ impl L1Client {
             serde_json::json!([{ "to": format!("{to}"), "data": format!("0x{}", hex::encode(data)) }, "latest"]),
         )
         .await?;
-        hex_u64(&out)
+        let value = decode_uint_word(&out)?;
+        u64::try_from(value).map_err(|_| anyhow!("{signature} returned {value}, which does not fit in 64 bits"))
     }
 
     /// `claimedNullifiers(bytes32)` on the destination Bridge. `nullifier` is
@@ -248,7 +290,7 @@ impl L1Client {
     ) -> std::result::Result<(String, serde_json::Value), SendFailure> {
         let from = format!("{}", self.address());
         let not_sent = |error: anyhow::Error| SendFailure { tx_hash: None, reverted: false, error };
-        let chain_id = self.chain_id().await.map_err(not_sent)?;
+        let chain_id = self.verify_chain().await.map_err(not_sent)?;
         let nonce = rpc(&self.rpc_url, "eth_getTransactionCount", serde_json::json!([from, "pending"]))
             .await
             .and_then(|v| hex_u64(&v))
@@ -427,10 +469,22 @@ pub fn deposit_index_from_receipt(receipt: &serde_json::Value, bridge: Address, 
     }
 }
 
+/// Strict decoder for an eth_call result that is one uint: `0x` + exactly 64
+/// hex digits. Anything else is an error, never zero: an empty `0x` is what
+/// a call to an address with no code returns, and reading it as a zero
+/// balance or allowance would hide the wrong address.
+fn decode_uint_word(v: &serde_json::Value) -> Result<U256> {
+    let s = v.as_str().ok_or_else(|| anyhow!("eth_call returned {v}, not a hex word"))?;
+    let raw = s.strip_prefix("0x").ok_or_else(|| anyhow!("eth_call result `{s}` is not 0x-prefixed"))?;
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("eth_call result `{s}` is not a 32-byte word");
+    }
+    U256::from_str_radix(raw, 16).map_err(|e| anyhow!("eth_call result `{s}` is not hex: {e}"))
+}
+
 /// Strict bool-word decoder for one-word eth_call results: `0x` + exactly 64
-/// hex digits encoding 0 or 1. Deliberately stricter than erc20_allowance's
-/// `unwrap_or` default — a malformed response must refuse the burn, never
-/// read as "unclaimed".
+/// hex digits encoding 0 or 1. A malformed response must refuse the burn,
+/// never read as "unclaimed".
 fn decode_bool_word(v: &serde_json::Value) -> Result<bool> {
     let s = v.as_str().ok_or_else(|| anyhow!("eth_call returned {v}, not a hex bool word"))?;
     let raw = s.strip_prefix("0x").ok_or_else(|| anyhow!("eth_call bool word `{s}` is not 0x-prefixed"))?;
@@ -539,6 +593,94 @@ pub(crate) mod tests {
         }
     }
 
+    fn word(value: u64) -> serde_json::Value {
+        serde_json::json!(format!("0x{value:064x}"))
+    }
+
+    /// Values that are not one 32-byte hex word.
+    fn malformed_words() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!("0x"),                              // a call to an address with no code
+            serde_json::json!(""),
+            serde_json::json!("0x5"),                             // not a full word
+            serde_json::json!(format!("0x{}", "0".repeat(63))),
+            serde_json::json!(format!("0x{}", "0".repeat(65))),
+            serde_json::json!(format!("0x{}", "g".repeat(64))),   // not hex
+            serde_json::json!("0".repeat(64)),                    // missing 0x
+            serde_json::json!(null),
+            serde_json::json!(5u8),
+            serde_json::json!({}),
+        ]
+    }
+
+    #[test]
+    fn a_uint_word_decodes_only_from_a_full_hex_word() {
+        assert_eq!(decode_uint_word(&word(0)).unwrap(), U256::ZERO);
+        assert_eq!(decode_uint_word(&word(1_000_000)).unwrap(), U256::from(1_000_000u64));
+        assert_eq!(decode_uint_word(&serde_json::json!(format!("0x{}", "f".repeat(64)))).unwrap(), U256::MAX);
+        for bad in malformed_words() {
+            assert!(decode_uint_word(&bad).is_err(), "{bad} must be an error, not zero");
+        }
+    }
+
+    #[test]
+    fn a_quantity_decodes_only_from_prefixed_hex() {
+        assert_eq!(hex_u64(&serde_json::json!("0x0")).unwrap(), 0);
+        assert_eq!(hex_u64(&serde_json::json!("0x1")).unwrap(), 1);
+        assert_eq!(hex_u64(&serde_json::json!("0xaa36a7")).unwrap(), 11_155_111);
+        assert_eq!(hex_u64(&serde_json::json!("0xffffffffffffffff")).unwrap(), u64::MAX);
+        let bads = [
+            serde_json::json!("0x"),
+            serde_json::json!(""),
+            serde_json::json!("1"),                    // missing 0x
+            serde_json::json!("0x+1"),
+            serde_json::json!("0x0x1"),
+            serde_json::json!("0xzz"),
+            serde_json::json!("0x10000000000000000"), // exceeds u64
+            serde_json::json!(null),
+            serde_json::json!(1u8),
+        ];
+        for bad in &bads {
+            assert!(hex_u64(bad).is_err(), "{bad} must be an error");
+        }
+    }
+
+    #[tokio::test]
+    async fn token_reads_decode_a_valid_word() {
+        let (url, _) = spawn_json_rpc_fixture(|_| rpc_ok(word(42)));
+        let client = L1Client::read_only(url);
+        assert_eq!(client.erc20_balance(test_bridge()).await.unwrap(), U256::from(42u64));
+        assert_eq!(client.erc20_allowance(test_bridge(), test_bridge()).await.unwrap(), U256::from(42u64));
+        assert_eq!(client.call_u64(test_bridge(), "provedDepositCount()").await.unwrap(), 42);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_token_read_is_an_error_not_zero() {
+        for bad in malformed_words() {
+            let shown = bad.to_string();
+            let (url, _) = spawn_json_rpc_fixture(move |_| rpc_ok(bad.clone()));
+            let client = L1Client::read_only(url);
+            assert!(client.erc20_balance(test_bridge()).await.is_err(), "balance {shown}");
+            assert!(client.erc20_allowance(test_bridge(), test_bridge()).await.is_err(), "allowance {shown}");
+            assert!(client.call_u64(test_bridge(), "provedDepositCount()").await.is_err(), "count {shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_token_read_is_an_error_not_zero() {
+        let (url, _) = spawn_json_rpc_fixture(|_| rpc_err("execution reverted"));
+        let client = L1Client::read_only(url);
+        assert!(client.erc20_balance(test_bridge()).await.is_err());
+        assert!(client.erc20_allowance(test_bridge(), test_bridge()).await.is_err());
+        assert!(client.call_u64(test_bridge(), "provedDepositCount()").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_count_wider_than_u64_is_an_error() {
+        let (url, _) = spawn_json_rpc_fixture(|_| rpc_ok(serde_json::json!(format!("0x{}", "f".repeat(64)))));
+        assert!(L1Client::read_only(url).call_u64(test_bridge(), "provedDepositCount()").await.is_err());
+    }
+
     #[tokio::test]
     async fn the_claimed_nullifier_call_sends_the_selector_and_the_passed_word() {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -640,6 +782,92 @@ pub(crate) mod tests {
         assert!(matches!(rpc_call(&url, "eth_sendRawTransaction", serde_json::json!(["ok"])).await, RpcOutcome::Result(_)));
         // Nothing listens on port 9: no answer at all.
         assert!(matches!(rpc_call("http://127.0.0.1:9", "eth_sendRawTransaction", serde_json::json!([])).await, RpcOutcome::Unreachable(_)));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_rpc_response_is_refused() {
+        let (url, _) = spawn_json_rpc_fixture(|_| rpc_ok(serde_json::json!("f".repeat(MAX_RPC_RESPONSE_BYTES))));
+        let Err(err) = rpc(&url, "eth_call", serde_json::json!([])).await else {
+            panic!("an over-limit response must be refused");
+        };
+        assert!(format!("{err:#}").contains("byte limit"), "{err:#}");
+        assert!(matches!(rpc_call(&url, "eth_sendRawTransaction", serde_json::json!([])).await, RpcOutcome::Unreachable(_)));
+    }
+
+    #[test]
+    fn signing_requires_the_configured_chain() {
+        assert_eq!(signing_chain_id(Some(11_155_111), 11_155_111).unwrap(), 11_155_111);
+        let err = signing_chain_id(Some(1), 5).expect_err("a mismatch must be refused").to_string();
+        assert!(err.contains("chain id 5") && err.contains("chain id 1"), "{err}");
+        assert!(signing_chain_id(None, 1).is_err(), "a client with no configured chain must not sign");
+    }
+
+    fn signing_client(rpc_url: String, expected_chain_id: u64) -> L1Client {
+        L1Client {
+            signer: PrivateKeySigner::from_bytes(&[7u8; 32].into()).unwrap(),
+            rpc_url,
+            expected_chain_id: Some(expected_chain_id),
+        }
+    }
+
+    /// A node on chain id 5 that accepts every other call, recording the
+    /// methods it is asked for.
+    fn spawn_chain_5_node() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = methods.clone();
+        let (url, _) = spawn_json_rpc_fixture(move |req| {
+            let method = req["method"].as_str().unwrap_or_default().to_string();
+            seen.lock().unwrap().push(method.clone());
+            match method.as_str() {
+                "eth_chainId" => rpc_ok(serde_json::json!("0x5")),
+                "eth_feeHistory" => rpc_ok(serde_json::json!({ "baseFeePerGas": ["0x1"], "reward": [["0x1"]] })),
+                _ => rpc_ok(serde_json::json!("0x5208")),
+            }
+        });
+        (url, methods)
+    }
+
+    #[tokio::test]
+    async fn a_send_on_the_wrong_chain_is_refused_before_signing() {
+        let (url, methods) = spawn_chain_5_node();
+        let mut recorded = false;
+        let failure = signing_client(url, 1)
+            .send_recorded(test_bridge(), vec![1, 2, 3], U256::ZERO, |_| {
+                recorded = true;
+                Ok(())
+            })
+            .await
+            .expect_err("the rpc serves chain 5 while the config says chain 1");
+        assert!(!failure.is_unresolved(), "nothing was signed or sent");
+        assert!(failure.tx_hash.is_none());
+        assert!(!recorded, "no transaction hash exists to record");
+        let message = format!("{:#}", failure.error);
+        assert!(message.contains("chain id 5") && message.contains("chain id 1"), "{message}");
+        assert_eq!(*methods.lock().unwrap(), ["eth_chainId"], "the send stops at the chain check");
+    }
+
+    #[tokio::test]
+    async fn a_send_on_the_configured_chain_goes_on_to_broadcast() {
+        let (url, methods) = spawn_chain_5_node();
+        // The node answers the broadcast with a hash that is not ours, which
+        // ends the send without waiting for a receipt.
+        let failure = signing_client(url, 5)
+            .send_recorded(test_bridge(), vec![1, 2, 3], U256::ZERO, |_| Ok(()))
+            .await
+            .expect_err("the fixture returns a foreign transaction hash");
+        assert!(failure.is_unresolved());
+        assert!(methods.lock().unwrap().iter().any(|m| m == "eth_sendRawTransaction"));
+    }
+
+    #[tokio::test]
+    async fn a_read_only_client_cannot_send() {
+        let (url, methods) = spawn_chain_5_node();
+        let failure = L1Client::read_only(url)
+            .send_recorded(test_bridge(), vec![], U256::ZERO, |_| Ok(()))
+            .await
+            .expect_err("a read-only client has no configured chain to sign for");
+        assert!(!failure.is_unresolved());
+        assert!(!methods.lock().unwrap().iter().any(|m| m == "eth_sendRawTransaction"));
     }
 
     #[test]

@@ -142,7 +142,7 @@ class Agent:
 
     def verify(self, header, price):
         r = self.c.call_tool("x402_verify",
-                             {"x_payment": header, "expected_amount_nano": price}, timeout=600)
+                             {"x_payment": header, "expectedAmount": price, "expectedAsset": "PSY"}, timeout=600)
         return bool(r.get("valid")), r
 
     def balance_events(self):

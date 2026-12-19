@@ -1,6 +1,37 @@
 use super::*;
 use crate::wallet_network;
 
+/// How long one faucet claim may take, from connecting to the last byte of
+/// the reply. A claim can take much longer than an ordinary read.
+const FAUCET_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Largest faucet reply accepted; a real one is a few hundred bytes.
+const MAX_FAUCET_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// POST one JSON-RPC request to the faucet and return its JSON reply.
+///
+/// The URL can be chosen by the agent and only that URL's host passed the
+/// outbound guard, so a redirect is reported as an error and never followed.
+async fn post_faucet(url: &str, body: &serde_json::Value, timeout: Duration) -> Result<serde_json::Value, String> {
+    let client = crate::services_http::client().map_err(|e| format!("{e:#}"))?;
+    let resp = client.post(url).json(body).timeout(timeout).send().await.map_err(|e| {
+        if e.is_timeout() {
+            format!("faucet at {url} did not answer within {}s", timeout.as_secs_f32())
+        } else {
+            format!("faucet service unreachable at {url}: {e:#}")
+        }
+    })?;
+    if resp.status().is_redirection() {
+        return Err(format!(
+            "faucet at {url} answered HTTP {} (a redirect), which is not followed; pass the final faucet URL",
+            resp.status().as_u16()
+        ));
+    }
+    crate::services_http::read_json_capped(resp, MAX_FAUCET_RESPONSE_BYTES)
+        .await
+        .map_err(|e| format!("faucet at {url} sent no usable reply: {e:#}"))
+}
+
 #[tool_router(router = private_tools_router, vis = "pub(crate)")]
 impl PsyWalletServer {
     #[tool(
@@ -21,13 +52,9 @@ impl PsyWalletServer {
             "jsonrpc": "2.0", "id": 1, "method": "psy_claim_faucet",
             "params": [{ "recipient_user_id": user.user_id }],
         });
-        let resp = match reqwest::Client::new().post(&url).json(&body).send().await {
-            Ok(r) => r,
-            Err(e) => return err_json(format!("faucet service unreachable at {url}: {e:#}"), json!({ "gate": "faucet" })),
-        };
-        let parsed: serde_json::Value = match resp.json().await {
+        let parsed = match post_faucet(&url, &body, FAUCET_TIMEOUT).await {
             Ok(v) => v,
-            Err(e) => return err_json(format!("faucet returned a non-JSON response: {e:#}"), json!({ "gate": "faucet" })),
+            Err(e) => return err_json(e, json!({ "gate": "faucet" })),
         };
         if let Some(err) = parsed.get("error") {
             return err_json(format!("faucet refused: {err}"), json!({ "gate": "faucet" }));
@@ -285,6 +312,89 @@ fn private_transfer_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::l1::tests::{rpc_ok, spawn_json_rpc_fixture};
+    use std::sync::atomic::Ordering;
+
+    /// A listener that reads each request head and then runs `answer` on the
+    /// connection. Returns its base URL.
+    fn spawn_raw_http(answer: impl Fn(std::net::TcpStream) + Send + 'static) -> String {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => head.push(byte[0]),
+                    }
+                }
+                answer(stream);
+            }
+        });
+        url
+    }
+
+    fn faucet_request() -> serde_json::Value {
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "psy_claim_faucet", "params": [{ "recipient_user_id": 7 }] })
+    }
+
+    #[tokio::test]
+    async fn a_faucet_reply_is_returned_as_json() {
+        let (url, calls) = spawn_json_rpc_fixture(|_| rpc_ok(json!({ "operator_user_id": 3 })));
+        let reply = post_faucet(&url, &faucet_request(), Duration::from_secs(5)).await.unwrap();
+        assert_eq!(reply["result"]["operator_user_id"], 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_faucet_redirect_is_an_error_and_is_not_followed() {
+        use std::io::Write;
+        // Only the first host passed the outbound guard; the redirect target
+        // stands in for an internal service.
+        let (internal, internal_calls) = spawn_json_rpc_fixture(|_| rpc_ok(json!({ "operator_user_id": 3 })));
+        let redirector = spawn_raw_http(move |mut stream| {
+            let _ = stream.write_all(
+                format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {internal}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+        });
+        let err = post_faucet(&redirector, &faucet_request(), Duration::from_secs(5))
+            .await
+            .expect_err("a redirect must be refused");
+        assert!(err.contains("307") && err.contains("redirect"), "{err}");
+        assert_eq!(internal_calls.load(Ordering::SeqCst), 0, "the redirect target must not be contacted");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_faucet_reply_is_refused() {
+        let (url, _) = spawn_json_rpc_fixture(|_| rpc_ok(json!("f".repeat(MAX_FAUCET_RESPONSE_BYTES))));
+        let Err(err) = post_faucet(&url, &faucet_request(), Duration::from_secs(5)).await else {
+            panic!("an over-limit reply must be refused");
+        };
+        assert!(err.contains("byte limit"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_faucet_that_never_answers_times_out() {
+        // Holds each connection open without answering, far longer than the
+        // limit under test.
+        let silent = spawn_raw_http(|stream| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(3));
+                drop(stream);
+            });
+        });
+        let started = Instant::now();
+        let err = post_faucet(&silent, &faucet_request(), Duration::from_millis(200))
+            .await
+            .expect_err("a silent faucet must not hold the call");
+        assert!(started.elapsed() < Duration::from_secs(2), "returned after {:?}", started.elapsed());
+        assert!(err.contains("did not answer"), "{err}");
+    }
 
     #[test]
     fn private_transfer_failure_preserves_submitted_and_uncertain_charges() {

@@ -95,6 +95,9 @@ pub(super) fn validator(operation: &str) -> Option<Validate> {
         },
         "claim_batch" => |v| {
             let a: ClaimBatchArgs = from_value(v)?;
+            // One approval must not spend through an open-ended list of legs.
+            ensure!(a.transfers.len() + a.withdraws.len() <= policy::MAX_BATCH_PAYMENTS,
+                "a batch carries at most {} payments (transfers plus withdrawals)", policy::MAX_BATCH_PAYMENTS);
             let mut legs = Vec::new();
             if !a.public_claims.is_empty() { legs.push(PolicyCharge::wallet("claim", 0)); }
             if !a.backup_paths.is_empty() || !a.deposit_indices.is_empty() || !a.deposit_refs.is_empty() {
@@ -147,6 +150,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_mixed_batch_carries_at_most_the_batch_payment_limit() {
+        let transfer = |id: u64| serde_json::json!({"to_user_id": id, "amount": 1, "token": "PSY"});
+        let batch = |count: u64| serde_json::json!({"session": "", "transfers": (1..=count).map(transfer).collect::<Vec<_>>()});
+        let validate = validator("claim_batch").unwrap();
+        assert_eq!(validate(batch(policy::MAX_BATCH_PAYMENTS as u64)).unwrap().len(), policy::MAX_BATCH_PAYMENTS);
+        let refused = validate(batch(policy::MAX_BATCH_PAYMENTS as u64 + 1)).map(|legs| legs.len()).unwrap_err().to_string();
+        assert!(refused.contains("at most"), "{refused}");
+    }
+
+    #[test]
     fn valid_manual_arguments_decode_for_every_transaction() {
         let address = "0x1111111111111111111111111111111111111111";
         for (op, args) in [
@@ -168,6 +181,47 @@ mod tests {
         ] {
             if let Err(e) = validator(op).unwrap()(args) { panic!("{op}: {e:#}"); }
         }
+    }
+
+    /// A preview that is refused must show up in the owner's blocked list;
+    /// otherwise prepare answers "is this recipient allowed?" unobserved.
+    #[test]
+    fn a_refused_preview_is_recorded_as_a_blocked_attempt() {
+        let mut engine = PolicyEngine::new();
+        engine.set_current_wallet("localhost", 42);
+        let policy = engine.create_policy("test",
+            Limits { per_transaction: 5_000, per_day: 10_000, per_month: None, total_budget: None },
+            Some(vec!["7".into()]), vec!["transfer".into()]);
+        let legs = |to: u64| validator("transfer").unwrap()(json!({"session":"", "to_user_id": to, "amount": 1})).unwrap();
+
+        assert!(engine.transaction_policy("localhost", 42, &legs(7), None, None).is_ok());
+        assert!(engine.denied_log(10, None).is_empty(), "an allowed preview records nothing");
+
+        assert!(engine.transaction_policy("localhost", 42, &legs(8), None, None).is_err());
+        let blocked = engine.denied_log(10, None);
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].policy_id, policy);
+        assert_eq!(blocked[0].recipient, "8");
+        assert_eq!(blocked[0].method, "transfer");
+        assert!(blocked[0].reason.contains("allowlist"), "{}", blocked[0].reason);
+
+        assert!(engine.transaction_policy("localhost", 42, &legs(9), Some(&policy), None).is_err());
+        assert_eq!(engine.denied_log(10, None).len(), 2, "a refusal by the named policy is recorded too");
+    }
+
+    /// One policy refusing is not a refusal when another permits the payment.
+    #[test]
+    fn a_preview_another_policy_permits_records_nothing() {
+        let mut engine = PolicyEngine::new();
+        engine.set_current_wallet("localhost", 42);
+        let create = |engine: &mut PolicyEngine, recipient: &str| engine.create_policy("test",
+            Limits { per_transaction: 5_000, per_day: 10_000, per_month: None, total_budget: None },
+            Some(vec![recipient.into()]), vec!["transfer".into()]);
+        create(&mut engine, "8");
+        let eligible = create(&mut engine, "7");
+        let legs = validator("transfer").unwrap()(json!({"session":"", "to_user_id": 7, "amount": 1})).unwrap();
+        assert_eq!(engine.transaction_policy("localhost", 42, &legs, None, None).unwrap(), eligible);
+        assert!(engine.denied_log(10, None).is_empty());
     }
 
     #[test]

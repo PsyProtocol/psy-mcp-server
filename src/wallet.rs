@@ -293,7 +293,7 @@ const REGISTRATION_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// capabilities compiled into the identity's circuit. A plain key wallet has
 /// none — its authority is unrestricted at the circuit level and bounded only
 /// by policy.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LoadedUser {
     /// Local display name; never used for cryptographic identity.
     pub name: String,
@@ -310,6 +310,21 @@ pub struct LoadedUser {
     /// must come from the key, or the address becomes linkable to the
     /// public user id.
     pub private_key: QHashOut<F>,
+}
+
+/// Hand-written so that a `{:?}` in a log line or an error never prints the key.
+impl std::fmt::Debug for LoadedUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedUser")
+            .field("name", &self.name)
+            .field("pk_hash", &self.pk_hash)
+            .field("user_id", &self.user_id)
+            .field("fingerprint", &self.fingerprint)
+            .field("sign_type", &self.sign_type)
+            .field("mandate", &self.mandate)
+            .field("private_key", &"[redacted]")
+            .finish()
+    }
 }
 
 impl LoadedUser {
@@ -2201,12 +2216,13 @@ fn parse_canonical_amount(v: &serde_json::Value) -> Result<u64> {
 
 impl IncomingPrivateNote {
     /// Parse the `note_proof` envelope every Psy wallet emits and drains.
-    /// Accepts either the envelope itself or a whole `psy_private_payment`
-    /// packet (whose `noteProofRaw` holds the envelope as a nested string).
+    /// Accepts the envelope itself, a whole `psy_private_payment` packet
+    /// (`noteProofRaw` holds the envelope as a nested string) or the body of a
+    /// `psy_private_transfer_proof` event (`note_proof_raw`).
     pub fn parse(raw: &str) -> Result<Self> {
         let value: serde_json::Value = serde_json::from_str(raw.trim()).context("note is not valid JSON")?;
-        let env: serde_json::Value = match value.get("noteProofRaw") {
-            Some(serde_json::Value::String(inner)) => serde_json::from_str(inner).context("noteProofRaw is not valid JSON")?,
+        let env: serde_json::Value = match value.get("noteProofRaw").or_else(|| value.get("note_proof_raw")) {
+            Some(serde_json::Value::String(inner)) => serde_json::from_str(inner).context("the nested note proof is not valid JSON")?,
             Some(other) => other.clone(),
             None => value,
         };
@@ -2873,7 +2889,13 @@ pub struct DepositNote {
     #[serde(default = "legacy_index_confirmed")]
     pub index_confirmed: bool,
     pub l1_tx_hash: Option<String>,
+    /// True once a claim for this deposit was SUBMITTED. Submission is not
+    /// inclusion: the End Cap can still be dropped, so this is a reason to
+    /// skip the deposit by default, never proof that it was claimed.
     pub claimed: bool,
+    /// The End Cap that carried the submitted claim, for checking it later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_end_cap: Option<String>,
     #[serde(default)]
     pub delivered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2965,6 +2987,34 @@ fn u64_to_u32x8_be(v: u64) -> [u32; 8] {
 }
 
 impl DepositNote {
+    /// Record that a claim for this deposit went out in `end_cap`.
+    pub fn record_claim_submission(&mut self, end_cap: &str) {
+        self.claimed = true;
+        self.claim_end_cap = Some(end_cap.to_string());
+    }
+
+    /// Whether a claim should leave this deposit out. A deposit with a
+    /// submitted claim is skipped unless the owner asks to claim it again,
+    /// which is the way back when that End Cap never landed.
+    pub fn skip_claim(&self, reclaim: bool) -> bool {
+        self.claimed && !reclaim
+    }
+
+    /// What the server knows about a deposit it skips: that a claim was
+    /// submitted, not that it settled.
+    pub fn claim_submission_report(&self) -> serde_json::Value {
+        serde_json::json!({
+            "status": "ok",
+            "submitted": false,
+            "claimSubmitted": true,
+            "claimEndCap": self.claim_end_cap,
+            "inclusionVerified": false,
+            "depositIndex": self.expected_deposit_index,
+            "sourceChainIndex": self.source_chain_index,
+            "note": "A claim for this deposit was submitted earlier, so it is skipped. This server did not verify that the claim was included. If the balance never arrived, call claim_deposit with reclaim=true; the token contract admits each deposit once.",
+        })
+    }
+
     /// The bytes32 forms the Router call carries.
     pub fn l1_words(&self) -> Result<([u8; 32], [u8; 32])> {
         // shield_address_hex is ELEMENTS order (see receive_identity) — parse
@@ -3835,5 +3885,93 @@ pub(crate) mod private_transfer_fixture {
             default_network: network.clone(),
             networks: RwLock::new(HashMap::from([(network, Arc::new(Mutex::new(state)))])),
         }
+    }
+}
+
+#[cfg(test)]
+mod deposit_claim_record_tests {
+    use super::DepositNote;
+
+    fn saved_note() -> DepositNote {
+        serde_json::from_value(serde_json::json!({
+            "network": "localhost", "note_secret": [13, 14, 15, 16], "nullifier_secret": [9, 10, 11, 12],
+            "shield_address_hex": "0000000000000001:0000000000000002:0000000000000003:0000000000000004",
+            "l1_token_address": "0x0000000000000000000000000000000000000001", "l2_token_contract_id": 4,
+            "amount_base_units": 4_000_000, "source_chain_index": 0, "expected_deposit_index": 7,
+            "l1_tx_hash": "0xdeposit", "claimed": false,
+        }))
+        .expect("a backup written before the claim record existed still loads")
+    }
+
+    #[test]
+    fn a_fresh_backup_is_claimable() {
+        let note = saved_note();
+        assert_eq!(note.claim_end_cap, None);
+        assert!(!note.skip_claim(false));
+    }
+
+    #[test]
+    fn a_submitted_claim_is_recorded_with_its_end_cap() {
+        let mut note = saved_note();
+        note.record_claim_submission("leaf-1");
+        let reloaded: DepositNote = serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
+        assert!(reloaded.claimed);
+        assert_eq!(reloaded.claim_end_cap.as_deref(), Some("leaf-1"));
+    }
+
+    #[test]
+    fn a_submitted_claim_is_skipped_unless_the_owner_asks_to_reclaim() {
+        let mut note = saved_note();
+        note.record_claim_submission("leaf-1");
+        assert!(note.skip_claim(false));
+        assert!(!note.skip_claim(true), "a claim whose End Cap never landed must stay recoverable");
+    }
+
+    #[test]
+    fn a_submitted_claim_is_not_reported_as_settled() {
+        let mut note = saved_note();
+        note.record_claim_submission("leaf-1");
+        let report = note.claim_submission_report();
+        assert_eq!(report["claimSubmitted"], true);
+        assert_eq!(report["inclusionVerified"], false);
+        assert_eq!(report["claimEndCap"], "leaf-1");
+        assert_eq!(report["depositIndex"], 7);
+        assert!(report["note"].as_str().unwrap().contains("reclaim"), "{report}");
+        assert!(report.get("alreadyClaimed").is_none(), "submission is not proof of a claim");
+    }
+
+    #[test]
+    fn a_backup_marked_claimed_by_an_older_server_reports_no_end_cap() {
+        let mut note = saved_note();
+        note.claimed = true;
+        let report = note.claim_submission_report();
+        assert_eq!(report["claimSubmitted"], true);
+        assert!(report["claimEndCap"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod loaded_user_debug_tests {
+    use super::*;
+
+    /// A `{:?}` of the wallet in a log line or an error must not carry the key.
+    #[test]
+    fn debug_output_leaves_the_private_key_out() {
+        let user = LoadedUser {
+            name: "Wallet".into(),
+            pk_hash: QHashOut::<F>::from_values(1, 2, 3, 4),
+            user_id: 7,
+            fingerprint: QHashOut::<F>::from_values(5, 6, 7, 8),
+            sign_type: "zk".into(),
+            mandate: None,
+            private_key: QHashOut::<F>::from_values(0xdead_beef_0000_0001, 0xdead_beef_0000_0002, 0xdead_beef_0000_0003, 0xdead_beef_0000_0004),
+        };
+        let shown = format!("{user:?}");
+        assert!(shown.contains("user_id: 7"), "{shown}");
+        assert!(shown.contains("private_key: \"[redacted]\""), "{shown}");
+        let key = format!("{:?}", user.private_key);
+        assert!(!shown.contains(&key), "{shown}");
+        assert!(!shown.to_ascii_lowercase().contains("deadbeef"), "{shown}");
+        assert!(!shown.contains(&0xdead_beef_0000_0001u64.to_string()), "{shown}");
     }
 }

@@ -137,15 +137,30 @@ impl PsyWalletServer {
         if let Err(e) = keystore::persist_active_wallet(network.as_str(), &loaded.pk_hash.to_string()) {
             tracing::warn!("could not persist active wallet on {}: {e:#}", network.as_str());
         }
-        let policy_id = match self.policy.lock().unwrap().create_policy_for(
-            (network.as_str(), loaded.user_id), &a.agent_id, requested, a.allowed_recipients, vec![],
-            |reason| owner_gate_for_widening(a.owner_token.as_deref(), reason),
-        ) {
-            Ok(id) => id,
-            Err(e) => return err_json(
-                format!("wallet is available but its policy was not created: {e:#}"),
-                json!({ "gate": "policy", "network": network.as_str(), "userId": loaded.user_id, "policyCreated": false }),
-            ),
+        // Importing a wallet that already has a policy keeps that policy. A
+        // second one would start with zero counters and whatever limits this
+        // call names, and the first one's allowlist and lifetime cap would stop
+        // binding as soon as the new one permits a payment.
+        let existing = if a.mode == "load" {
+            self.policy.lock().unwrap().policy_ids_for_wallet(network.as_str(), loaded.user_id)
+        } else {
+            Vec::new()
+        };
+        let policy_id = if existing.is_empty() {
+            match self.policy.lock().unwrap().create_policy_for(
+                (network.as_str(), loaded.user_id), &a.agent_id, requested, a.allowed_recipients, vec![],
+                |reason| owner_gate_for_widening(a.owner_token.as_deref(), reason),
+            ) {
+                Ok(id) => json!(id),
+                Err(e) => return err_json(
+                    format!("wallet is available but its policy was not created: {e:#}"),
+                    json!({ "gate": "policy", "network": network.as_str(), "userId": loaded.user_id, "policyCreated": false }),
+                ),
+            }
+        } else if existing.len() == 1 {
+            json!(existing[0])
+        } else {
+            serde_json::Value::Null
         };
         let mut result = json!({
             "network": network.as_str(),
@@ -159,6 +174,12 @@ impl PsyWalletServer {
             "note": "Key registered with REAL on-chain proving via WalletSession. Issue a session with issue_session to let the agent spend.",
             "next": "Call describe_policy to see, in plain terms, what this agent is allowed to do.",
         });
+        if !existing.is_empty() {
+            result["policyReused"] = json!(true);
+            result["policyIds"] = json!(existing);
+            result["allowedRecipientCount"] = serde_json::Value::Null;
+            result["note"] = json!("This wallet already has a policy, which is kept. The limits passed with this import were not applied; use update_policy to change them.");
+        }
         if let (Some(obj), Some(path)) = (result.as_object_mut(), key_backup_path) {
             // The backup path goes to the server log (the owner's terminal),
             // NEVER into the tool result: a tool result is model context, the
@@ -586,7 +607,7 @@ impl PsyWalletServer {
             Ok(None) => {}
             Err(e) => return err_json(format!("{e:#}"), json!({ "gate": "args" })),
         }
-        let update_result = policy.update_policy(
+        let update_result = policy.update_policy_removing(
             &a.policy_id,
             a.per_transaction_nano,
             a.per_day_nano,
@@ -594,12 +615,8 @@ impl PsyWalletServer {
             a.total_budget_nano,
             a.allowed_recipients,
             methods,
+            a.remove_limits.as_deref().unwrap_or_default(),
         );
-        if let Ok(()) = &update_result {
-            if let Some(removes) = &a.remove_limits {
-                let _ = policy.remove_limits(&a.policy_id, removes);
-            }
-        }
         match update_result {
             Ok(()) => match policy.describe(&a.policy_id) {
                 Ok(d) => ok_json(json!({ "updated": a.policy_id, "summary": d.summary, "policy": d })),

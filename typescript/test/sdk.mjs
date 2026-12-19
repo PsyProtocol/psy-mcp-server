@@ -51,3 +51,51 @@ test("SDK proves without broadcasting and checks the receipt against the trace",
     provider.destroy();
   }
 });
+
+test("broadcast marks only the SDK's definite rejection shapes as rejected", async () => {
+  const config = JSON.parse(readFileSync(new URL("../../config.json", import.meta.url)));
+  const provider = new PsyProvider(config.networks.testnet);
+  const proof = { userId: 5n, envelope: "envelope", endcap: "proof", hash: "22".repeat(32), traceHash: "33".repeat(32) };
+  provider.getRealmForUser = () => ({ getLatestBlockState: async () => ({ checkpoint_id: 42 }) });
+  let thrown;
+  provider.server = { free() {}, submit_endcap_job_json: async () => { throw thrown; } };
+  // The wasm entry point rejects with Error("Error submitting endcap job: " + the outermost Rust error).
+  const sdk = text => Error("Error submitting endcap job: " + text);
+  const rpc = (code, message) => "submit_end_cap_proof rpc call failed `RpcError { code: ServerError(" + code +
+    "), message: " + JSON.stringify(message) + ", data: None }`";
+  const anchor = "stale trace anchor: user 5 start_user_leaf_hash changed while proving; rebuild the trace against the latest state 0xaa 0xbb";
+  const mismatch = "Invalid start_user_leaf_hash, left: HashOut { elements: [1, 2, 3, 4] }, right: HashOut { elements: [5, 6, 7, 8] }";
+  try {
+    for (const error of [
+      sdk(anchor),
+      sdk("stale nonce: chain state advanced while building this tx, please rebuild the tx with the latest state"),
+    ]) {
+      thrown = error;
+      await assert.rejects(provider.broadcastTransaction(proof), { code: "TRANSACTION_REJECTED", cause: error }, error.message);
+    }
+    for (const error of [
+      // An edge's own "start leaf changed" reply can follow delivery to another edge, so it proves nothing.
+      sdk(rpc(-32001, mismatch)),
+      sdk(rpc(-32009, "end cap submitter is busy: delivery is not confirmed")),
+      sdk(rpc(-32009, mismatch)),
+      sdk(rpc(-32603, mismatch)),
+      sdk("end cap for user_id 5 at unique_pending_id 675 has already been submitted"),
+      sdk("end cap submitter busy before storage: gathering generation changed before storage"),
+      sdk("another similar tx is pending, please wait for it to be confirmed"),
+      sdk("end cap confirmation unresolved after HTTP 200 admission for user 5 nonce 9 leaf 0xcc (will not rebuild trace; trigger_error=" + anchor + ")"),
+      sdk("error sending request for url (https://edge.example/)"),
+      sdk("submit_end_cap_proof returned a response that did not decode"),
+      Error(mismatch),
+      Error(anchor),
+      Object.assign(new TypeError("fetch failed"), { cause: Object.assign(Error("read ECONNRESET"), { code: "ECONNRESET" }) }),
+      "Error submitting endcap job: " + rpc(-32001, mismatch),
+      { message: "Error submitting endcap job: " + anchor },
+      undefined,
+    ]) {
+      thrown = error;
+      await assert.rejects(provider.broadcastTransaction(proof), { code: "SUBMISSION_UNKNOWN" }, String(error?.message ?? error));
+    }
+  } finally {
+    provider.destroy();
+  }
+});

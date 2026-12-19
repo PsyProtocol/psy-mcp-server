@@ -352,6 +352,36 @@ fn attack_url_dressing_cannot_impersonate_an_approved_host() {
     }
 }
 
+/// The allowlist must judge the host the HTTP client will connect to. These
+/// forms read as an approved name to a hand-written `://` split while the URL
+/// parser sends the request somewhere else.
+#[test]
+fn attack_url_forms_the_http_client_reads_differently_are_refused() {
+    let (mut e, _pid, t) = engine_with(
+        open_limits(),
+        Some(vec!["https://good.example.com/paid".into(), "Psy-00000007".into()]),
+    );
+    for bad in [
+        "https://evil.example\\@good.example.com/x", // backslash ends the authority
+        "https:/evil.example/x://good.example.com/",  // one slash still means evil.example
+        "https:evil.example/x://good.example.com/",   // no slash still means evil.example
+        "https:evil.example/x://7",                   // must not read as user id 7
+        "https://evil.example/x://psy-7",
+        "x://7",                                      // not a web URL, and not user id 7
+        "https://psy-7/x",                            // a host named like a Psy id is not that id
+    ] {
+        assert!(
+            e.authorize(&t, bad, 1, "x402_fetch").is_err(),
+            "`{bad}` must be refused (normalized to `{}`)",
+            normalize_recipient(bad)
+        );
+    }
+    // The approved names still work, however the default port is spelled.
+    for ok in ["https://good.example.com:443/paid", "https://good.example.com/other", "7", "Psy-7"] {
+        assert!(e.authorize(&t, ok, 1, "x402_fetch").is_ok(), "`{ok}` is an approved name");
+    }
+}
+
 /// The x402 alias pair (payee user id, seller URL). Approving EITHER name is
 /// approving that seller; approving neither must deny.
 #[test]
